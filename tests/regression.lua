@@ -24,18 +24,26 @@ local function near(actual, expected, label)
         string.format("%s: expected %.5f, got %s", label or "value", expected, tostring(actual)))
 end
 
-local function newWorld(initialSpells)
+local function noop() end
+
+-- Widget mocks absorb layout calls the tests do not inspect.
+local function mockWidget(fields)
+    return setmetatable(fields or {}, {__index = function() return noop end})
+end
+
+local function newWorld(initialSpells, setup)
     local state = {
         spells = initialSpells or {}, book = {}, frames = {}, timers = {}, combat = false,
         healing = 0, damage = {}, critChance = 0, critReads = 0,
         actions = {}, prints = {}, bonusReads = 0,
         descReads = {}, hooks = {}, known = {}, secret = {}, tooltipLines = {}, loadRequests = {},
+        tooltipHooks = {},
     }
     local env = setmetatable({}, {__index = _G})
     env._G = env
     env.SlashCmdList = {}
     env.Enum = {
-        TooltipDataType = {Spell = 1}, SpellBookSpellBank = {Player = 0},
+        TooltipDataType = {Spell = 1, Macro = 25}, SpellBookSpellBank = {Player = 0},
         SpellBookItemType = {Spell = 1, FutureSpell = 2, Flyout = 3},
     }
     env.STANDARD_TEXT_FONT = "mock-font"
@@ -117,13 +125,22 @@ local function newWorld(initialSpells)
         local description = type(spell.desc) == "function" and spell.desc(state) or spell.desc
         return {id = id, lines = state.tooltipLines[id] or {{leftText = description}}}
     end}
-    env.TooltipDataProcessor = {AddTooltipPostCall = function(_, fn) state.tooltipHook = fn end}
-    env.CreateFrame = function()
-        local frame = {events = {}, scripts = {}}
+    env.TooltipDataProcessor = {AddTooltipPostCall = function(kind, fn)
+        state.tooltipHooks[kind] = fn
+        if kind == env.Enum.TooltipDataType.Spell then state.tooltipHook = fn end
+    end}
+    env.CreateFrame = function(frameType, name, parent)
+        local frame = mockWidget({events = {}, scripts = {}, shown = true, frameType = frameType,
+            name = name, parent = parent})
         function frame:RegisterEvent(event) self.events[event] = true end
         function frame:RegisterUnitEvent(event) self.events[event] = true end
-        function frame:SetScript(name, fn) self.scripts[name] = fn end
+        function frame:SetScript(scriptName, fn) self.scripts[scriptName] = fn end
+        function frame:Show() self.shown = true end
+        function frame:Hide() self.shown = false end
+        function frame:SetPoint(...) self.point = {...} end
+        function frame:CreateTexture() return mockWidget() end
         state.frames[#state.frames + 1] = frame
+        if name then env[name] = frame end
         return frame
     end
     env.HasAction = function(slot) return state.actions[slot] ~= nil end
@@ -140,10 +157,6 @@ local function newWorld(initialSpells)
         end
     end
     env.ActionButton_UpdateAction = function() end
-
-    local chunk = assert(loadstring(source, "@ForeverRank.lua"))
-    setfenv(chunk, env)
-    chunk("ForeverRank", {})
 
     local world = {state = state, env = env}
     function world:event(event, ...)
@@ -185,7 +198,7 @@ local function newWorld(initialSpells)
     function world:private(name)
         -- Re-read upvalues so atomic cache replacement remains testable.
         private, visited = {}, {}
-        if state.tooltipHook then collect(state.tooltipHook) end
+        for _, hook in pairs(state.tooltipHooks) do collect(hook) end
         for _, frame in ipairs(state.frames) do
             for _, fn in pairs(frame.scripts) do collect(fn) end
         end
@@ -226,9 +239,12 @@ local function newWorld(initialSpells)
         state.tooltipHook(tooltip, {id = id, lines = lines or {{leftText = description}}})
         return tooltip
     end
-    function world:button(name, slot)
-        local button = {action = slot}
+    -- options.frame makes the button answer like a widget, so frame scans can find it.
+    function world:button(name, slot, options)
+        options = options or {}
+        local button = {action = slot, GetAction = options.getAction}
         function button:CreateFontString()
+            if options.brokenFont then error("this button cannot hold font strings") end
             local font = {shown = false, text = ""}
             function font:SetFont() end
             function font:SetPoint() end
@@ -238,11 +254,133 @@ local function newWorld(initialSpells)
             function font:Hide() self.shown = false end
             return font
         end
-        env[name] = button
+        if options.frame then
+            local function guard()
+                if options.forbidden then error("attempt to access a forbidden frame") end
+            end
+            function button:IsForbidden() return options.forbidden == true end
+            function button:GetName() guard() return name end
+            function button:IsObjectType(kind) guard() return kind == (options.objectType or "CheckButton") end
+        end
+        if name then env[name] = button end
         return button
     end
+    -- Mimics EnumerateFrames over the given widgets.
+    function world:enumerate(frames)
+        env.EnumerateFrames = function(current)
+            if current == nil then return frames[1] end
+            for index, frame in ipairs(frames) do
+                if frame == current then return frames[index + 1] end
+            end
+        end
+    end
+    function world:actionButtonLibrary(major)
+        local lib = {buttons = {}, callbacks = {}}
+        function lib:GetAllButtons()
+            local copy = {}
+            for button in pairs(self.buttons) do copy[button] = true end
+            return copy
+        end
+        -- CallbackHandler-1.0 accepts a string owner with a function handler.
+        lib.RegisterCallback = function(owner, event, handler)
+            assert(type(owner) == "string" and type(handler) == "function", "CallbackHandler usage")
+            lib.callbacks[event] = lib.callbacks[event] or {}
+            lib.callbacks[event][owner] = handler
+        end
+        function lib:Fire(event, ...)
+            for _, handler in pairs(self.callbacks[event] or {}) do handler(event, ...) end
+        end
+        env.LibStub = env.LibStub or {libraries = {}, GetLibrary = function(self, name)
+            return self.libraries[name]
+        end}
+        env.LibStub.libraries[major or "LibActionButton-1.0"] = lib
+        return lib
+    end
+    function world:settingsAPI()
+        local settings = {checkboxes = {}, values = {}}
+        env.Settings = {
+            VarType = {Boolean = "boolean"},
+            RegisterVerticalLayoutCategory = function(name)
+                settings.category = {name = name, ID = 77, GetID = function(self) return self.ID end}
+                return settings.category
+            end,
+            RegisterAddOnSetting = function(category, variable, key, tbl, varType, label, default)
+                assert(category == settings.category, "setting category")
+                assert(type(tbl) == "table" and tbl == env.ForeverRankDB, "saved variable table")
+                if tbl[key] == nil then tbl[key] = default end
+                local setting = {variable = variable, key = key, tbl = tbl, varType = varType,
+                    label = label, default = default, notified = 0}
+                function setting:SetValueChangedCallback(fn) self.callback = fn end
+                function setting:SetValue(value)
+                    self.tbl[self.key] = value
+                    if self.callback then self.callback(self, value) end
+                end
+                function setting:NotifyUpdate() self.notified = self.notified + 1 end
+                settings.values[key] = setting
+                return setting
+            end,
+            CreateCheckbox = function(category, setting, tooltip)
+                settings.checkboxes[#settings.checkboxes + 1] = {key = setting.key, tooltip = tooltip}
+            end,
+            RegisterAddOnCategory = function(category) settings.registered = category end,
+            OpenToCategory = function(id) settings.opened = id end,
+        }
+        return settings
+    end
+    function world:withMinimap(width, height)
+        env.Minimap = mockWidget({
+            GetWidth = function() return width or 140 end,
+            GetHeight = function() return height or 140 end,
+            GetCenter = function() return 500, 400 end,
+            GetEffectiveScale = function() return 1 end,
+        })
+        return env.Minimap
+    end
+    function world:gameTooltip()
+        local tooltip = {lines = {}, shown = false}
+        function tooltip:SetOwner(owner) self.owner = owner end
+        function tooltip:AddLine(text) self.lines[#self.lines + 1] = {text} end
+        function tooltip:Show() self.shown = true end
+        function tooltip:Hide() self.shown = false end
+        env.GameTooltip = tooltip
+        return tooltip
+    end
+    function world:slash(message)
+        env.SlashCmdList.FOREVERRANK(message or "")
+    end
+    function world:printed(pattern)
+        local count = 0
+        for _, line in ipairs(state.prints) do
+            if tostring(line[1]):find(pattern, 1, true) then count = count + 1 end
+        end
+        return count
+    end
+    function world:macroTooltip(data, owner)
+        local tooltip = {lines = {}, shown = false}
+        function tooltip:AddLine(text) self.lines[#self.lines + 1] = {text} end
+        function tooltip:AddDoubleLine(a, b) self.lines[#self.lines + 1] = {a, b} end
+        function tooltip:Show() self.shown = true end
+        function tooltip:GetOwner() return owner end
+        state.tooltipHooks[env.Enum.TooltipDataType.Macro](tooltip, data)
+        return tooltip
+    end
+
+    if setup then setup(world) end
+    world.preloadGlobals = {}
+    for key in pairs(env) do world.preloadGlobals[key] = true end
+    local chunk = assert(loadstring(source, "@ForeverRank.lua"))
+    setfenv(chunk, env)
+    chunk("ForeverRank", {})
     world:event("ADDON_LOADED", "ForeverRank")
     return world
+end
+
+local function tooltipText(tooltip)
+    local parts = {}
+    for _, line in ipairs(tooltip.lines) do
+        for _, text in ipairs(line) do parts[#parts + 1] = tostring(text) end
+    end
+    return table.concat(parts, "\n")
 end
 
 local tests = {}
@@ -744,6 +882,368 @@ test("combat page changes defer badge work until combat ends", function()
     world:event("PLAYER_REGEN_ENABLED")
     world:drainTimers()
     assert(button.foreverRankBadge.text:find("R2", 1, true), "post-combat badge must use current action")
+end)
+
+
+-- Bar addons ------------------------------------------------------------------
+
+local function twoRanks(world)
+    world:addSpell(1, "Badge Heal", 1, "Heals the target for 100.", 50)
+    world:addSpell(2, "Badge Heal", 2, "Heals the target for 150.", 200)
+    world:learn(1)
+    world:learn(2)
+end
+
+test("LibActionButton bar buttons read their slot through GetAction", function()
+    local world = newWorld(nil, function(w) w.lib = w:actionButtonLibrary() end)
+    twoRanks(world)
+    world.state.actions[13] = 2
+    -- LibActionButton leaves button.action at 0 until the button's contents change.
+    local button = world:button("PrimeBarsBar1Button1", 0, {getAction = function() return "action", 13 end})
+    world.lib.buttons[button] = true
+    world:event("PLAYER_LOGIN")
+    world:scan()
+    equal(button.foreverRankBadge and button.foreverRankBadge.shown, true, "PrimeBars badge")
+    assert(button.foreverRankBadge.text:find("R2", 1, true), "PrimeBars badge must show Rank 2")
+end)
+
+test("buttons created or repaged after login report through LibActionButton callbacks", function()
+    local world = newWorld(nil, function(w) w.lib = w:actionButtonLibrary() end)
+    twoRanks(world)
+    world.state.actions[1], world.state.actions[13] = 1, 2
+    world:event("PLAYER_LOGIN")
+    world:scan()
+    local slot = 1
+    local button = world:button(nil, 0, {getAction = function() return "action", slot end})
+    world.lib:Fire("OnButtonCreated", button)
+    world:drainTimers()
+    assert(button.foreverRankBadge.text:find("R1", 1, true), "new unnamed button must show Rank 1")
+    slot = 13
+    world.lib:Fire("OnButtonUpdate", button)
+    world:drainTimers()
+    assert(button.foreverRankBadge.text:find("R2", 1, true), "repaged button must show Rank 2")
+    slot = 14
+    world.lib:Fire("OnButtonContentsChanged", button, "0", "action", 14)
+    world:drainTimers()
+    equal(button.foreverRankBadge.shown, false, "empty slot hides the badge")
+end)
+
+test("ElvUI's own LibActionButton copy is hooked too", function()
+    local world = newWorld(nil, function(w) w.lib = w:actionButtonLibrary("LibActionButton-1.0-ElvUI") end)
+    twoRanks(world)
+    world.state.actions[25] = 1
+    local button = world:button("ElvUI_Bar3Button1", 0, {getAction = function() return "action", 25 end})
+    world.lib.buttons[button] = true
+    world:event("PLAYER_LOGIN")
+    world:scan()
+    equal(button.foreverRankBadge and button.foreverRankBadge.shown, true, "ElvUI badge")
+end)
+
+test("spell-type library buttons badge their spell without an action slot", function()
+    local world = newWorld(nil, function(w) w.lib = w:actionButtonLibrary() end)
+    twoRanks(world)
+    local button = world:button("BT4Button40", 0, {getAction = function() return "spell", 2 end})
+    world.lib.buttons[button] = true
+    world:event("PLAYER_LOGIN")
+    world:scan()
+    assert(button.foreverRankBadge.text:find("R2", 1, true), "spell button must show Rank 2")
+end)
+
+test("frame scans find bar addon buttons but skip pet, plain and forbidden frames", function()
+    local world = newWorld()
+    twoRanks(world)
+    world.state.actions[1] = 1
+    local bar = world:button("BT4Button1", 1, {frame = true})
+    local pet = world:button("PetActionButton1", nil, {frame = true})
+    local plain = world:button("SomeAddonButton1", 1, {frame = true, objectType = "Button"})
+    local forbidden = world:button("ForbiddenButton1", 1, {frame = true, forbidden = true})
+    local unnumbered = world:button("SomeAddonButton", 1, {frame = true})
+    world:enumerate({forbidden, pet, plain, unnumbered, bar})
+    world:event("PLAYER_ENTERING_WORLD")
+    world:drainTimers()
+    equal(bar.foreverRankBadge and bar.foreverRankBadge.shown, true, "frame-scanned bar badge")
+    for label, button in pairs({pet = pet, plain = plain, forbidden = forbidden, unnumbered = unnumbered}) do
+        equal(button.foreverRankBadge, nil, label .. " button badge")
+    end
+    world:slash("buttons")
+    equal(world:printed("Tracking 1 action buttons: 0 on Blizzard's main bars, 0 from LibActionButton, "
+        .. "1 from other bars. 1 currently hold a spell."), 1, "button report")
+end)
+
+test("button discovery during combat waits until combat ends", function()
+    local world = newWorld()
+    twoRanks(world)
+    world:scan()
+    world.state.actions[1] = 1
+    local bar = world:button("PrimeBarsBar2Button1", 1, {frame = true})
+    world:enumerate({bar})
+    local enumerate, scans = world.env.EnumerateFrames, 0
+    world.env.EnumerateFrames = function(current)
+        if current == nil then scans = scans + 1 end
+        return enumerate(current)
+    end
+    world.state.combat = true
+    world:event("PLAYER_ENTERING_WORLD")
+    world:drainTimers()
+    equal(scans, 0, "no frame scan in combat")
+    equal(bar.foreverRankBadge, nil, "no badge work in combat")
+    world.state.combat = false
+    world:event("PLAYER_REGEN_ENABLED")
+    world:drainTimers()
+    equal(bar.foreverRankBadge and bar.foreverRankBadge.shown, true, "badge after combat")
+end)
+
+test("one broken third-party button does not stop the other badges", function()
+    local world = newWorld()
+    twoRanks(world)
+    world.state.actions[1] = 1
+    local broken = world:button("BrokenBarButton1", 1, {frame = true, brokenFont = true})
+    local bar = world:button("PrimeBarsBar1Button1", 1, {frame = true})
+    world:enumerate({broken, bar})
+    world:event("PLAYER_ENTERING_WORLD")
+    world:drainTimers()
+    equal(bar.foreverRankBadge and bar.foreverRankBadge.shown, true, "badge after a failing button")
+end)
+
+-- Macros ----------------------------------------------------------------------
+
+test("macro tooltips with a nested spell block show rank metrics", function()
+    local world = newWorld()
+    twoRanks(world)
+    world:scan()
+    local tooltip = world:macroTooltip({type = 25, id = 4, lines = {
+        {type = 19, tooltipType = 1, tooltipID = 1, leftText = "Badge Heal"},
+    }})
+    equal(tooltip.shown, true, "macro tooltip annotated")
+    local text = tooltipText(tooltip)
+    assert(text:find("ForeverRank", 1, true) and text:find("HPM", 1, true), "macro HPM line")
+    assert(text:find("Peak Mana Efficiency", 1, true), "macro rank status")
+end)
+
+test("other macros use the spell the hovered button's macro casts", function()
+    local world = newWorld()
+    twoRanks(world)
+    world:scan()
+    world.env.GetMacroSpell = function(index) if index == 4 then return 2 end end
+    world.state.actions[7] = {type = "macro", id = 4}
+    local owner = world:button("ActionButton7", 7)
+    local tooltip = world:macroTooltip({type = 25, id = 4, lines = {{leftText = "Heal Macro"}}}, owner)
+    local text = tooltipText(tooltip)
+    assert(text:find("Best Rank Known", 1, true) and text:find("Rank 1", 1, true), "macro best rank")
+end)
+
+test("non-spell macros and macros hovered in combat add nothing", function()
+    local world = newWorld()
+    twoRanks(world)
+    world:scan()
+    world.env.GetMacroSpell = function() return nil end
+    world.state.actions[7] = {type = "macro", id = 5}
+    local owner = world:button("ActionButton7", 7)
+    equal(#world:macroTooltip({type = 25, id = 5, lines = {{leftText = "/dance"}}}, owner).lines, 0,
+        "non-spell macro lines")
+    world.state.combat = true
+    equal(#world:macroTooltip({type = 25, id = 4, lines = {
+        {type = 19, tooltipType = 1, tooltipID = 1},
+    }}).lines, 0, "combat macro lines")
+end)
+
+-- Channels --------------------------------------------------------------------
+
+test("channels outside the known families are read from the Channeled tooltip line", function()
+    local world = newWorld()
+    local description = "Ice shards pelt the target area doing 192 Frost damage over 8 sec."
+    world:addSpell(500, "Frost Storm", 1, description, 100, {castMS = 0})
+    world.state.tooltipLines[500] = {
+        {leftText = "Frost Storm", rightText = "Rank 1"}, {leftText = "100 Mana", rightText = "30 yd range"},
+        {leftText = "Channeled"}, {leftText = description},
+    }
+    local result = world:evaluate(500)
+    near(result.perCastSec, 24, "channel throughput uses the channel duration")
+    equal(result.isAoE, true, "target-area output is per target")
+    local hover = tooltipText(world:tooltip(500, description, world.state.tooltipLines[500]))
+    assert(hover:find("24.0/cast sec", 1, true), "hovered channel throughput")
+    assert(hover:find("Output shown per target", 1, true), "hovered AoE note")
+    -- The hovered tooltip alone is enough when headless tooltip data is unavailable.
+    local stream = "Causes 90 Shadow damage over 3 sec."
+    world:addSpell(503, "Mind Stream", 1, stream, 100, {castMS = 0})
+    local tooltipInfo = world.env.C_TooltipInfo
+    world.env.C_TooltipInfo = nil
+    local streamHover = tooltipText(world:tooltip(503, stream, {
+        {leftText = "Mind Stream"}, {leftText = "100 Mana"}, {leftText = "Channeled"}, {leftText = stream},
+    }))
+    assert(streamHover:find("30.0/cast sec", 1, true), "channel read from the hovered tooltip")
+    world.env.C_TooltipInfo = tooltipInfo
+    local rot = "Causes 192 Frost damage over 8 sec."
+    world:addSpell(501, "Frost Rot", 1, rot, 100, {castMS = 0})
+    world.state.tooltipLines[501] = {{leftText = "Frost Rot"}, {leftText = "100 Mana"}, {leftText = "Instant"}, {leftText = rot}}
+    near(world:evaluate(501).perCastSec, 128, "an instant periodic spell costs a global cooldown")
+end)
+
+test("the client's localized Channeled label is honoured", function()
+    local world = newWorld(nil, function(w) w.env.SPELL_CAST_CHANNELED = "Canalizado" end)
+    local description = "Causes 100 Shadow damage over 5 sec."
+    world:addSpell(502, "Shadow Stream", 1, description, 100, {castMS = 0})
+    world.state.tooltipLines[502] = {{leftText = "Shadow Stream"}, {leftText = "100 Mana"},
+        {leftText = "|cffffffffCanalizado|r"}, {leftText = description}}
+    near(world:evaluate(502).perCastSec, 20, "localized channel label")
+end)
+
+test("Blizzard and Volley ranks are channels through their family IDs", function()
+    local world = newWorld()
+    world:addSpell(10, "Blizzard", 1, "Ice shards pelt the target area doing 192 Frost damage over 8 sec.", 320, {castMS = 0})
+    world:addSpell(6141, "Blizzard", 2, "Ice shards pelt the target area doing 280 Frost damage over 8 sec.", 520, {castMS = 0})
+    near(world:evaluate(6141).perCastSec, 35, "Blizzard rank 2 throughput")
+    world:addSpell(1510, "Volley", 1,
+        "Continuously fires a volley of ammo at the target area, causing 50 Arcane damage to enemy targets within 8 yards every 1.00 second for 6 sec.",
+        200, {castMS = 0})
+    local volley = world:evaluate(1510)
+    near(volley.effectiveSingle, 300, "Volley output")
+    near(volley.perCastSec, 50, "Volley throughput")
+end)
+
+-- Options, launchers and language ---------------------------------------------
+
+test("options register as Blizzard settings and stay in step with slash commands", function()
+    local world = newWorld(nil, function(w) w.settings = w:settingsAPI() end)
+    local settings = world.settings
+    equal(settings.registered and settings.registered.name, "ForeverRank", "registered settings category")
+    equal(#settings.checkboxes, 3, "option checkbox count")
+    equal(settings.checkboxes[1].key, "showBadges", "first option")
+    equal(settings.checkboxes[2].key, "includeCrit", "second option")
+    equal(settings.checkboxes[3].key, "showMinimapButton", "third option")
+    equal(settings.values.showBadges.variable, "FOREVERRANK_SHOWBADGES", "setting variable")
+    twoRanks(world)
+    world.state.actions[1] = 1
+    local button = world:button("ActionButton1", 1)
+    world:scan()
+    equal(button.foreverRankBadge.shown, true, "initial badge")
+    settings.values.showBadges:SetValue(false)
+    world:drainTimers()
+    equal(button.foreverRankBadge.shown, false, "badge hidden from the options panel")
+    world:slash("badges")
+    world:drainTimers()
+    equal(world.env.ForeverRankDB.showBadges, true, "slash command value")
+    equal(settings.values.showBadges.notified, 1, "options panel notified")
+    equal(button.foreverRankBadge.shown, true, "badge shown again")
+    world:slash("options")
+    equal(settings.opened, 77, "slash command opens the options")
+end)
+
+test("the options panel cannot open in combat", function()
+    local world = newWorld(nil, function(w) w.settings = w:settingsAPI() end)
+    world.state.combat = true
+    world:slash("options")
+    equal(world.settings.opened, nil, "options in combat")
+    equal(world:printed("Options open out of combat."), 1, "combat explanation")
+end)
+
+test("the AddOn Compartment entry opens options and prints the summary", function()
+    local world = newWorld(nil, function(w)
+        w.settings = w:settingsAPI()
+        w.tip = w:gameTooltip()
+    end)
+    local env = world.env
+    env.ForeverRank_OnAddonCompartmentClick("ForeverRank", "LeftButton")
+    equal(world.settings.opened, 77, "left click opens options")
+    env.ForeverRank_OnAddonCompartmentClick("ForeverRank", "RightButton")
+    equal(world:printed("Peak Mana Efficiency Summary"), 1, "right click prints the summary")
+    local menuButton = {}
+    env.ForeverRank_OnAddonCompartmentEnter("ForeverRank", menuButton)
+    equal(world.tip.owner, menuButton, "compartment tooltip owner")
+    equal(world.tip.shown, true, "compartment tooltip")
+    env.ForeverRank_OnAddonCompartmentLeave("ForeverRank", menuButton)
+    equal(world.tip.shown, false, "compartment tooltip hidden")
+end)
+
+test("the TOC's compartment hooks name real functions", function()
+    if not io or not io.open then return end
+    local file = io.open("ForeverRank.toc", "rb")
+    if not file then return end
+    local toc = file:read("*a")
+    file:close()
+    local world = newWorld()
+    local found = 0
+    for field, name in toc:gmatch("## (AddonCompartmentFunc%a*): (%S+)") do
+        found = found + 1
+        equal(type(world.env[name]), "function", field)
+    end
+    equal(found, 3, "compartment fields in the TOC")
+    assert(toc:find("## IconTexture: ", 1, true), "compartment icon")
+end)
+
+test("the minimap button follows its option and the minimap's shape", function()
+    local world = newWorld(nil, function(w) w:withMinimap(140, 140) end)
+    world:event("PLAYER_LOGIN")
+    local button = world.env.ForeverRankMinimapButton
+    equal(button and button.shown, true, "minimap button shown by default")
+    world:slash("minimap")
+    equal(button.shown, false, "minimap button hidden")
+    world:slash("minimap")
+    equal(button.shown, true, "minimap button shown again")
+    local offset = world:private("GetMinimapButtonOffset")
+    local x, y = offset(0, 140, 140, "ROUND")
+    near(x, 75, "round x")
+    near(y, 0, "round y")
+    x, y = offset(45, 140, 140, "SQUARE")
+    near(x, 75, "square corner x")
+    near(y, 75, "square corner y")
+    x, y = offset(45, 140, 140, "CORNER-TOPRIGHT")
+    near(x, 75 * math.cos(math.rad(45)), "rounded corner x")
+    x, y = offset(135, 140, 140, "CORNER-TOPRIGHT")
+    near(x, -75, "square corner beside a rounded one")
+    near(y, 75, "square corner y beside a rounded one")
+    x, y = offset(225, 140, 140, "SIDE-LEFT")
+    near(x, 75 * math.cos(math.rad(225)), "rounded left side")
+    x, y = offset(315, 140, 140, "TRICORNER-TOPLEFT")
+    near(x, 75, "the one square corner of a tricorner")
+    near(y, -75, "the one square corner of a tricorner y")
+end)
+
+test("no minimap button is made when the option is off or there is no minimap", function()
+    local noMap = newWorld()
+    noMap:event("PLAYER_LOGIN")
+    equal(noMap.env.ForeverRankMinimapButton, nil, "no minimap")
+    local world = newWorld(nil, function(w)
+        w:withMinimap()
+        w.env.ForeverRankDB = {showMinimapButton = false}
+    end)
+    world:event("PLAYER_LOGIN")
+    equal(world.env.ForeverRankMinimapButton, nil, "minimap button option off")
+end)
+
+test("non-English clients get a one-time language notice", function()
+    local world = newWorld(nil, function(w) w.env.GetLocale = function() return "esES" end end)
+    world:event("PLAYER_LOGIN")
+    equal(world:printed("(esES) is not supported yet"), 1, "login notice")
+    world:event("PLAYER_LOGIN")
+    equal(world:printed("(esES) is not supported yet"), 1, "notice is not repeated")
+    world:slash("")
+    equal(world:printed("No supported multi-rank"), 1, "empty summary")
+    local english = newWorld(nil, function(w) w.env.GetLocale = function() return "enUS" end end)
+    english:event("PLAYER_LOGIN")
+    equal(english:printed("not supported yet"), 0, "no notice on English clients")
+end)
+
+test("saved settings from 0.3.x keep their values", function()
+    local world = newWorld(nil, function(w) w.env.ForeverRankDB = {showBadges = false, includeCrit = false} end)
+    local db = world.env.ForeverRankDB
+    equal(db.showBadges, false, "badges stay off")
+    equal(db.includeCrit, false, "crit stays off")
+    equal(db.showMinimapButton, true, "new option default")
+    equal(db.minimapAngle, 200, "default minimap angle")
+end)
+
+test("the addon only creates its documented globals", function()
+    local world = newWorld(nil, function(w) w:withMinimap() end)
+    world:event("PLAYER_LOGIN")
+    local allowed = {
+        ForeverRankDB = true, SLASH_FOREVERRANK1 = true, SLASH_FOREVERRANK2 = true,
+        ForeverRank_OnAddonCompartmentClick = true, ForeverRank_OnAddonCompartmentEnter = true,
+        ForeverRank_OnAddonCompartmentLeave = true, ForeverRankMinimapButton = true,
+    }
+    for key in pairs(world.env) do
+        if not world.preloadGlobals[key] then assert(allowed[key], "unexpected global: " .. tostring(key)) end
+    end
 end)
 
 local failures = 0

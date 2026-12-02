@@ -3,6 +3,10 @@
 ## Notes: Live HPM, DPM, and downrank efficiency calculator for WoW: Forever.
 ## Author: Phil
 ## Version: @project-version@
+## IconTexture: Interface\Icons\INV_Misc_Book_09
+## AddonCompartmentFunc: ForeverRank_OnAddonCompartmentClick
+## AddonCompartmentFuncOnEnter: ForeverRank_OnAddonCompartmentEnter
+## AddonCompartmentFuncOnLeave: ForeverRank_OnAddonCompartmentLeave
 ## SavedVariablesPerCharacter: ForeverRankDB
 ## X-Curse-Project-ID: 1745516
 
