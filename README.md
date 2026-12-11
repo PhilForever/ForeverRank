@@ -6,9 +6,9 @@ Calculations start with your live tooltip totals, which already include gear, ta
 
 ## Rank comparisons and badges
 
-The addon compares supported ranks in your learned spellbook. Hovering an unlearned spell does not add it to the comparison. It refreshes after gear, spellbook, player stat, aura, and talent changes. Tooltip calculations and badge refreshes defer during combat and rebuild afterward.
+The addon compares supported ranks in your learned spellbook. Hovering an unlearned spell does not add it to the comparison. It refreshes after gear, spellbook, player stat, aura, and talent changes. Tooltip calculations and badge refreshes defer during combat and rebuild afterward. Inside instances it keeps the values from outside (see [Dungeons, raids and battlegrounds](#dungeons-raids-and-battlegrounds)).
 
-Rank badges appear on ranked spells in your action bars:
+Rank badges appear on ranked spells in your action bars, and on macros that cast one:
 
 - **Green:** The most mana-efficient rank in the comparison.
 - **Gold:** The highest learned rank in the comparison, when it is not also the most efficient.
@@ -25,7 +25,19 @@ Run `/frank buttons` to rescan and see how many buttons ForeverRank tracks.
 
 ## Macros
 
-Spells cast by macros on your action bars get the same tooltip lines as the spell itself. ForeverRank uses the spell the macro shows with `#showtooltip`, or otherwise the spell the macro would cast right now.
+A macro on your action bars counts as the spell it casts. Its button gets that spell's rank badge, and its tooltip gets the same lines as the spell itself. ForeverRank uses the spell the macro shows with `#showtooltip`, or otherwise the spell the macro would cast right now. A macro with conditions such as `[@mouseover]` or `[mod:shift]` follows whichever spell is current.
+
+## Dungeons, raids and battlegrounds
+
+Inside an instance ForeverRank measures nothing. It keeps showing the values it measured the last time you were outside. They are saved with your character, so they survive a reload or a relog inside the instance.
+
+The reason is the game's own tooltips. In dungeons they leave out the penalty that low ranks pay on Spell Healing and Spell Damage, so a low rank reads far stronger than it lands. [One player's report on the Blizzard forums](https://us.forums.blizzard.com/en/wow/t/bug-report-downranking-heals/2426509) has a Rank 1 Rejuvenation that read 63 in the open world and 272 in a dungeon with the same gear, while its ticks stayed the same. Compared from those numbers, Rank 1 would win every comparison in a dungeon. The game also hides your crit chance from addons there.
+
+What this means inside an instance:
+
+- The best rank, the badges, and the numbers ForeverRank adds are the ones from outside. Gear, talents, or buffs you change inside are picked up once you leave.
+- Where the game's tooltip disagrees with the outside measurement, ForeverRank's lines end with **Using values measured outside this instance.**
+- A spell ForeverRank has never measured outside is read inside and marked **Measured inside this instance.** This happens when you install or update the addon while inside one. Leaving once fixes it.
 
 ## Estimates and supported effects
 
@@ -39,7 +51,7 @@ Unsupported descriptions are omitted. These include ambiguous multi-effect outpu
 
 ### Downranking
 
-WoW: Forever gives ranks far below your level less benefit from Spell Damage and Spell Healing. ForeverRank does not apply its own formula for that penalty. It compares the totals the game prints in each rank's tooltip, so the comparison includes the penalty to the extent that the game's tooltip numbers do.
+WoW: Forever gives ranks far below your level less benefit from Spell Damage and Spell Healing. ForeverRank does not apply its own formula for that penalty. It compares the totals the game prints in each rank's tooltip. In the open world those totals already carry the penalty: in [the forum report](https://us.forums.blizzard.com/en/wow/t/bug-report-downranking-heals/2426509) described under [Dungeons, raids and battlegrounds](#dungeons-raids-and-battlegrounds), the Rank 1 spell's ticks matched its open-world tooltip (63 with 222 Spell Healing), not the 272 its dungeon tooltip showed. Inside instances the game's tooltips leave the penalty out, which is why ForeverRank does not measure there.
 
 ### Languages
 
@@ -63,6 +75,7 @@ On the minimap button and the AddOn Compartment entry, left-click opens the opti
 - `/frank crit` — Toggle estimated crit scaling.
 - `/frank minimap` — Toggle the minimap button.
 - `/frank buttons` — Rescan action bars and report how many buttons can show badges.
+- `/frank debug` — Describe the tooltip under your mouse: what the game reports for it and which spell ForeverRank found. Hover a spell or an action button first. Useful in bug reports.
 - `/frank help` — List these commands.
 
 ## Validation
@@ -79,4 +92,4 @@ Alternatively, install the optional Python dependency with `python -m pip instal
 python tests/run.py
 ```
 
-The suite checks parser totals, rank membership, refresh behavior, badge discovery on Blizzard and bar-addon buttons, macro and channel handling, and the options with controlled client mocks. It does not replace in-game validation of tooltip values, combat restrictions, or every spell's mechanics.
+The suite checks parser totals, rank membership, refresh behavior, the measurements kept for instances, badge discovery on Blizzard and bar-addon buttons, macro and channel handling, and the options with controlled client mocks. It does not replace in-game validation of tooltip values, combat restrictions, or every spell's mechanics.

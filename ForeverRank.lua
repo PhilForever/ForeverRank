@@ -2,12 +2,21 @@ local addonName = ...
 
 -- Only spellbook scans populate these learned-rank caches. Tooltip evaluation is pure.
 local rankCache, spellIDMap = {}, {}
+-- Every learned spell's measurement by spell ID, ranked or not.
+local spellResults = {}
 local cacheDirty, scanPending = true, false
 local badgePending = false
 local requestedSpellData, familyNames, channelSpells = {}, {}, {}
 local snapshotCrit = 0
+-- Set by each scan: the caches hold the measurements saved outside the instance the player is in.
+local insideInstance = false
+-- True between leaving one map and arriving on the next, when nothing is measured.
+local zoning = false
 
 local PREFIX = "|cff00ccff[ForeverRank]|r "
+local SNAPSHOT_FORMAT = 1
+local NOTE_OUTSIDE = "|cffaaaaaaUsing values measured outside this instance.|r"
+local NOTE_INSIDE = "|cffaaaaaaMeasured inside this instance.|r"
 local ICON = "Interface\\Icons\\INV_Misc_Book_09"
 local OPTION_DEFAULTS = {showBadges = true, includeCrit = true, showMinimapButton = true}
 local DEFAULT_MINIMAP_ANGLE = 200
@@ -59,6 +68,23 @@ local function GetCritChance()
     local chance = GetSpellCritChance and GetSpellCritChance()
     if not IsReadable(chance) or type(chance) ~= "number" then return 0 end
     return math.max(0, math.min(1, chance / 100))
+end
+
+-- In dungeons the game's spell tooltips leave out the low-rank spell power penalty,
+-- and inside instances the player's stats are hidden from addons, so nothing read
+-- there is used to compare ranks.
+local function IsInsideInstance()
+    if type(IsInInstance) == "function" then
+        local ok, inside = pcall(IsInInstance)
+        if ok and IsReadable(inside) and inside then return true end
+    end
+    local isActive = C_RestrictedActions and C_RestrictedActions.IsAddOnRestrictionActive
+    local map = Enum and Enum.AddOnRestrictionType and Enum.AddOnRestrictionType.Map
+    if isActive and map ~= nil then
+        local ok, active = pcall(isActive, map)
+        if ok and IsReadable(active) and active then return true end
+    end
+    return false
 end
 
 local function GetManaCost(spellID)
@@ -255,6 +281,22 @@ local function IsChanneledSpell(spellID, spellName, lines)
     return channeled
 end
 
+-- Fills in the numbers shown to the player from a measurement's own fields, so a
+-- saved measurement can follow the crit option without reading the game again.
+local function ApplyCrit(result, critChance)
+    local critMult = 1
+    if result.mode ~= "ABSORB" and ForeverRankDB and ForeverRankDB.includeCrit then
+        critMult = 1 + (critChance or GetCritChance()) * 0.5
+    end
+    local total = result.directAvg + result.dotAvg
+    local effective = result.directAvg * critMult + result.dotAvg * (result.critPeriodic and critMult or 1)
+    result.baseTotal, result.effectiveSingle = total, effective
+    result.basePerMana, result.effPerMana = total / result.manaCost, effective / result.manaCost
+    result.perCastSec = effective / result.execTime
+    result.perTickSec = result.duration > 0 and effective / result.duration or result.perCastSec
+    return result
+end
+
 local function EvaluateSpell(spellID, descText, critChance, tooltipLines)
     if not IsReadable(spellID) then return nil end
     local manaCost = GetManaCost(spellID)
@@ -268,21 +310,26 @@ local function EvaluateSpell(spellID, descText, critChance, tooltipLines)
     end
 
     -- Live Forever descriptions already include gear, talents and rank scaling.
-    local liveTotal = parsed.directAvg + parsed.dotAvg
-    local critMult = 1
-    if parsed.mode ~= "ABSORB" and ForeverRankDB and ForeverRankDB.includeCrit then
-        critMult = 1 + (critChance or GetCritChance()) * 0.5
+    return ApplyCrit({spellName=spellName, rankText=rankText, rankNum=rankNum, kind=parsed.kind, mode=parsed.mode,
+        manaCost=manaCost, directAvg=parsed.directAvg, dotAvg=parsed.dotAvg, duration=parsed.duration,
+        execTime=parsed.isChanneled and math.max(1.5, parsed.duration) or math.max(1.5, castTime),
+        critPeriodic=MatchesFamily(spellID, spellName, PERIODIC_CRIT_FAMILIES),
+        isAoE=parsed.isAoE, aoeTargets=1, isChanneled=parsed.isChanneled}, critChance)
+end
+
+local STORED_NUMBERS = {"manaCost", "directAvg", "dotAvg", "duration", "execTime"}
+
+-- Whether a measurement read back from saved variables is complete enough to use.
+local function IsStoredResult(entry)
+    if type(entry) ~= "table" or type(entry.spellName) ~= "string" or type(entry.rankText) ~= "string"
+            or type(entry.mode) ~= "string" or (entry.kind ~= "HEAL" and entry.kind ~= "DAMAGE")
+            or (entry.rankNum ~= nil and type(entry.rankNum) ~= "number") then
+        return false
     end
-    local periodicMult = MatchesFamily(spellID, spellName, PERIODIC_CRIT_FAMILIES) and critMult or 1
-    local effectiveSingle = parsed.directAvg * critMult + parsed.dotAvg * periodicMult
-    local execTime = parsed.isChanneled and math.max(1.5, parsed.duration) or math.max(1.5, castTime)
-    local perCastSec = effectiveSingle / execTime
-    return {spellName=spellName, rankText=rankText, rankNum=rankNum, kind=parsed.kind, mode=parsed.mode,
-        manaCost=manaCost, baseTotal=liveTotal, effectiveSingle=effectiveSingle,
-        basePerMana=liveTotal/manaCost, effPerMana=effectiveSingle/manaCost,
-        perCastSec=perCastSec,
-        perTickSec=parsed.duration > 0 and effectiveSingle/parsed.duration or perCastSec,
-        isAoE=parsed.isAoE, aoeTargets=1, isChanneled=parsed.isChanneled}
+    for _, field in ipairs(STORED_NUMBERS) do
+        if type(entry[field]) ~= "number" or entry[field] < 0 then return false end
+    end
+    return entry.manaCost > 0 and entry.execTime > 0
 end
 
 local function GetSpellRankLeaders(spellName)
@@ -354,7 +401,7 @@ local function HasActionInSlot(slot)
     return IsReadable(hasAction) and hasAction and true or false
 end
 
--- Returns the action a button currently shows, as GetActionInfo would: actionType, id.
+-- Returns the action a button currently shows, as GetActionInfo would: actionType, id, subType.
 local function ResolveButtonAction(button)
     local slot = button.action
     if not (IsReadable(slot) and type(slot) == "number" and slot > 0) then
@@ -372,13 +419,41 @@ local function ResolveButtonAction(button)
         end
     end
     if not slot or not HasActionInSlot(slot) then return nil end
-    local actionType, id = GetActionInfo(slot)
-    if IsReadable(actionType) and IsReadable(id) then return actionType, id end
+    local actionType, id, subType = GetActionInfo(slot)
+    if IsReadable(actionType) and IsReadable(id) and IsReadable(subType) then return actionType, id, subType end
+end
+
+local function FirstPositiveNumber(...)
+    for i = 1, select("#", ...) do
+        local value = select(i, ...)
+        if IsReadable(value) and type(value) == "number" and value > 0 then return value end
+    end
+end
+
+-- The spell a macro, given by index or name, would cast right now.
+local function GetMacroSpellID(macro)
+    if not GetMacroSpell then return nil end
+    return FirstPositiveNumber(select(2, pcall(GetMacroSpell, macro)))
+end
+
+-- The spell an action casts: its own, or the one its macro resolves to right now.
+local function GetActionSpellID(actionType, id, subType)
+    if type(id) ~= "number" then return nil end
+    if actionType == "spell" then return id end
+    if actionType ~= "macro" then return nil end
+    -- This client names the macro's current spell itself and says so in subType.
+    -- Clients without a subType name the macro instead.
+    if subType == "spell" then return id end
+    if subType == nil then return GetMacroSpellID(id) end
+end
+
+local function GetButtonSpellID(button)
+    return GetActionSpellID(ResolveButtonAction(button))
 end
 
 local function GetBadgeText(button)
-    local actionType, id = ResolveButtonAction(button)
-    local meta = actionType == "spell" and spellIDMap[id]
+    local spellID = GetButtonSpellID(button)
+    local meta = spellID and spellIDMap[spellID]
     if not meta or meta.rankNum <= 0 then return nil end
     local best, _, highest, _, count = GetSpellRankLeaders(meta.spellName)
     if count <= 1 then return nil end
@@ -476,7 +551,7 @@ end
 
 local function GetDescriptionFromLines(lines)
     for _, line in ipairs(lines or {}) do
-        if ParseSpellValues(line.leftText) then return line.leftText end
+        if type(line) == "table" and ParseSpellValues(line.leftText) then return line.leftText end
     end
 end
 
@@ -491,35 +566,34 @@ local function GetHeadlessSpellDescription(spellID)
     end
 end
 
-local function CacheLearnedSpell(spellID)
-    if not IsReadable(spellID) or type(spellID) ~= "number" then return end
+local function MeasureLearnedSpell(spellID)
     local name = GetSpellMeta(spellID)
     local description = GetHeadlessSpellDescription(spellID)
     local result = description and EvaluateSpell(spellID, description, snapshotCrit)
-    if result and result.rankText ~= "" and result.rankNum then
+    if not result and (not description or description == "" or not name)
+            and C_Spell and C_Spell.RequestLoadSpellData and not requestedSpellData[spellID] then
+        requestedSpellData[spellID] = "pending"
+        C_Spell.RequestLoadSpellData(spellID)
+    end
+    return result
+end
+
+local function StoreLearnedResult(spellID, result)
+    spellResults[spellID] = result
+    if result.rankText ~= "" and result.rankNum then
         rankCache[result.spellName] = rankCache[result.spellName] or {}
         rankCache[result.spellName][result.rankText] = {
             eff=result.effPerMana, avg=result.effectiveSingle, cost=result.manaCost,
             id=spellID, rankNum=result.rankNum, kind=result.kind,
         }
         spellIDMap[spellID] = {spellName=result.spellName, rankText=result.rankText, rankNum=result.rankNum}
-    elseif (not description or description == "" or not name)
-            and C_Spell and C_Spell.RequestLoadSpellData and not requestedSpellData[spellID] then
-        requestedSpellData[spellID] = "pending"
-        C_Spell.RequestLoadSpellData(spellID)
     end
 end
 
-local function ScanSpellbook()
-    if InCombatLockdown() then
-        cacheDirty = true
-        return
+local function ForEachLearnedSpell(visit)
+    local function visitReadable(spellID)
+        if IsReadable(spellID) and type(spellID) == "number" then visit(spellID) end
     end
-    InitDB()
-    table.wipe(rankCache)
-    table.wipe(spellIDMap)
-    snapshotCrit = GetCritChance()
-    cacheDirty = false
     if C_SpellBook and C_SpellBook.GetNumSpellBookSkillLines and Enum and Enum.SpellBookSpellBank then
         for i = 1, C_SpellBook.GetNumSpellBookSkillLines() do
             local skill = C_SpellBook.GetSpellBookSkillLineInfo(i)
@@ -528,7 +602,7 @@ local function ScanSpellbook()
                     local item = C_SpellBook.GetSpellBookItemInfo(slot, Enum.SpellBookSpellBank.Player)
                     if item and item.itemType == Enum.SpellBookItemType.Spell
                             and not item.isPassive and not item.isOffSpec then
-                        CacheLearnedSpell(item.spellID)
+                        visitReadable(item.spellID)
                     end
                 end
             end
@@ -538,9 +612,64 @@ local function ScanSpellbook()
             local _, _, offset, slots = GetSpellTabInfo(tab)
             for slot = offset + 1, offset + slots do
                 local kind, id = GetSpellBookItemInfo(slot, "spell")
-                if kind == "SPELL" then CacheLearnedSpell(id) end
+                if kind == "SPELL" then visitReadable(id) end
             end
         end
+    end
+end
+
+-- The measurements last taken outside an instance, kept with the character's settings.
+local function GetSavedSnapshot()
+    local snapshot = ForeverRankDB and ForeverRankDB.snapshot
+    if type(snapshot) == "table" and snapshot.format == SNAPSHOT_FORMAT and type(snapshot.spells) == "table"
+            and snapshot.locale == (GetLocale and GetLocale()) then
+        return snapshot
+    end
+end
+
+local function ScanSpellbook()
+    if InCombatLockdown() or zoning then
+        cacheDirty = true
+        return
+    end
+    InitDB()
+    table.wipe(rankCache)
+    table.wipe(spellIDMap)
+    table.wipe(spellResults)
+    cacheDirty = false
+    local saved = GetSavedSnapshot()
+    insideInstance = IsInsideInstance()
+    if insideInstance then
+        -- Nothing read in here can be trusted for comparing ranks, so every learned
+        -- spell keeps its measurement from outside. One never measured outside is
+        -- read in here and marked.
+        snapshotCrit = saved and type(saved.crit) == "number" and saved.crit or GetCritChance()
+        ForEachLearnedSpell(function(spellID)
+            local result = saved and saved.spells[spellID]
+            if IsStoredResult(result) then
+                ApplyCrit(result, snapshotCrit)
+            else
+                result = MeasureLearnedSpell(spellID)
+                if result then result.measuredInside = true end
+            end
+            if result then StoreLearnedResult(spellID, result) end
+        end)
+    else
+        snapshotCrit = GetCritChance()
+        local spells = {}
+        ForEachLearnedSpell(function(spellID)
+            local result = MeasureLearnedSpell(spellID)
+            if result then
+                StoreLearnedResult(spellID, result)
+                spells[spellID] = result
+            elseif saved and IsStoredResult(saved.spells[spellID]) then
+                -- Unreadable right now, for example while a buff makes it free: keep
+                -- its last measurement for the next instance.
+                spells[spellID] = saved.spells[spellID]
+            end
+        end)
+        ForeverRankDB.snapshot = {format = SNAPSHOT_FORMAT, locale = GetLocale and GetLocale(),
+            crit = snapshotCrit, spells = spells}
     end
     UpdateActionBarBadges()
 end
@@ -561,12 +690,24 @@ end
 
 -- Tooltips --------------------------------------------------------------------
 
+-- Returns what to show for a spell and, inside an instance, a note on where it was measured.
 -- descriptionLines may come from a macro tooltip. castLines must be the spell's
 -- own tooltip lines (or nil), because they decide whether the spell is channelled.
+local function GetTooltipResult(spellID, descriptionLines, castLines)
+    local description = GetHeadlessSpellDescription(spellID) or GetDescriptionFromLines(descriptionLines)
+    local live = EvaluateSpell(spellID, description, snapshotCrit, castLines)
+    if not insideInstance then return live end
+    local stored = spellResults[spellID]
+    if not stored or stored.measuredInside then return live, live and NOTE_INSIDE end
+    -- Only mention the outside measurement where the tooltip in here disagrees with it.
+    local differs = not live or live.manaCost ~= stored.manaCost
+        or math.abs(live.baseTotal - stored.baseTotal) > math.max(1, stored.baseTotal * 0.005)
+    return stored, differs and NOTE_OUTSIDE or nil
+end
+
 local function AnnotateSpellTooltip(tooltip, spellID, descriptionLines, castLines)
     if cacheDirty then ScanSpellbook() end
-    local description = GetHeadlessSpellDescription(spellID) or GetDescriptionFromLines(descriptionLines)
-    local result = EvaluateSpell(spellID, description, snapshotCrit, castLines)
+    local result, note = GetTooltipResult(spellID, descriptionLines, castLines)
     if not result then return end
     local metric = result.kind == "HEAL" and "HPM" or "DPM"
     local throughput = result.kind == "HEAL" and "HPCT" or "DPCT"
@@ -593,6 +734,7 @@ local function AnnotateSpellTooltip(tooltip, spellID, descriptionLines, castLine
             tooltip:AddDoubleLine("Best Rank Known:", string.format("|cffffd100%s|r (%.2f %s)", best, bestEff, metric))
         end
     end
+    if note then tooltip:AddLine(note) end
     tooltip:Show()
 end
 
@@ -601,31 +743,65 @@ local function OnSpellTooltip(tooltip, data)
     AnnotateSpellTooltip(tooltip, data.id, data.lines, data.lines)
 end
 
-local function FirstPositiveNumber(...)
-    for i = 1, select("#", ...) do
-        local value = select(i, ...)
-        if IsReadable(value) and type(value) == "number" and value > 0 then return value end
+local function ReadableText(text)
+    return IsReadable(text) and type(text) == "string" and StripColors(text) or ""
+end
+
+-- The first line with text names what a tooltip shows. A spell's rank sits to its right.
+local function GetTooltipTitle(lines)
+    local spellName = Enum and Enum.TooltipDataLineType and Enum.TooltipDataLineType.SpellName
+    for _, line in ipairs(lines) do
+        local title = type(line) == "table" and ReadableText(line.leftText) or ""
+        if title ~= "" then
+            local rank = ReadableText(line.rightText)
+            local isSpell = rank ~= "" or (spellName ~= nil and IsReadable(line.type) and line.type == spellName)
+            return title, rank, isSpell
+        end
     end
 end
 
-local function GetMacroTooltipSpellID(tooltip, data)
-    -- A macro showing a spell nests that spell's tooltip block and names it.
-    local spellType = Enum and Enum.TooltipDataType and Enum.TooltipDataType.Spell
-    for _, line in ipairs(type(data.lines) == "table" and data.lines or {}) do
-        local kind, id = type(line) == "table" and line.tooltipType, type(line) == "table" and line.tooltipID
-        if spellType and IsReadable(kind) and IsReadable(id) and kind == spellType
-                and type(id) == "number" and id > 0 then
-            return id
+-- The learned spell a tooltip names. Without a rank, a macro casts the highest one.
+local function FindLearnedSpell(spellName, rankText)
+    local ranks = rankCache[spellName]
+    if not ranks then return nil end
+    local found = ranks[rankText]
+    if not found and rankText == "" then
+        for _, entry in pairs(ranks) do
+            if not found or entry.rankNum > found.rankNum then found = entry end
         end
     end
-    -- Otherwise ask the hovered action button which spell its macro casts now.
-    local owner = tooltip.GetOwner and tooltip:GetOwner()
-    if type(owner) ~= "table" or not GetMacroSpell then return nil end
-    if type(owner.IsForbidden) == "function" and owner:IsForbidden() then return nil end
-    local ok, actionType, macroID = pcall(ResolveButtonAction, owner)
-    if ok and actionType == "macro" and macroID then
-        return FirstPositiveNumber(GetMacroSpell(macroID))
+    return found and found.id
+end
+
+-- The spell the tooltip's owner casts, when the owner is an action button.
+local function GetOwnerSpellID(tooltip)
+    local owner = tooltip:GetOwner()
+    if type(owner) ~= "table" or (type(owner.IsForbidden) == "function" and owner:IsForbidden()) then return nil end
+    return GetButtonSpellID(owner)
+end
+
+local function GetMacroTooltipSpellID(tooltip, data)
+    local lines = type(data.lines) == "table" and data.lines or {}
+    -- A #showtooltip macro nests the tooltip of what it shows and names it.
+    local spellType = Enum and Enum.TooltipDataType and Enum.TooltipDataType.Spell
+    for _, line in ipairs(lines) do
+        local kind, id = type(line) == "table" and line.tooltipType, type(line) == "table" and line.tooltipID
+        if not IsReadable(kind) or not IsReadable(id) then break end
+        if kind then
+            -- Anything but a spell, such as an item, is not for this addon.
+            if kind ~= spellType then return nil end
+            if type(id) == "number" and id > 0 then return id end
+            break
+        end
     end
+    -- Otherwise the hovered action button knows which spell its macro casts now.
+    local ok, spellID = pcall(GetOwnerSpellID, tooltip)
+    if ok and spellID then return spellID end
+    -- Last, the tooltip's own text: the spell it names, or the macro's name.
+    local title, rank, isSpell = GetTooltipTitle(lines)
+    if not title then return nil end
+    if isSpell then return FindLearnedSpell(title, rank) end
+    return GetMacroSpellID(title)
 end
 
 local function OnMacroTooltip(tooltip, data)
@@ -652,6 +828,9 @@ local function PrintSummary()
     end
     ScanSpellbook()
     print(PREFIX .. "Peak Mana Efficiency Summary (/frank help for commands):")
+    if insideInstance and next(spellResults) then
+        print("  You are inside an instance, so these are your values from outside it.")
+    end
     local names = {}
     for name in pairs(rankCache) do names[#names + 1] = name end
     table.sort(names)
@@ -679,6 +858,7 @@ local function PrintHelp()
     print("  /frank crit - Toggle estimated critical strikes")
     print("  /frank minimap - Toggle the minimap button")
     print("  /frank buttons - Rescan action bars and report which buttons can show badges")
+    print("  /frank debug - Describe the tooltip under your mouse, for bug reports")
 end
 
 local function PrintButtonReport()
@@ -691,21 +871,89 @@ local function PrintButtonReport()
     for _, button in ipairs(actionButtons) do
         local source = actionButtonSources[button]
         counts[source] = (counts[source] or 0) + 1
-        local ok, actionType = pcall(ResolveButtonAction, button)
-        if ok and actionType == "spell" then withSpell = withSpell + 1 end
+        local ok, spellID = pcall(GetButtonSpellID, button)
+        if ok and spellID then withSpell = withSpell + 1 end
     end
     print(string.format("%sTracking %d action buttons: %d on Blizzard's main bars, %d from LibActionButton, "
-        .. "%d from other bars. %d currently hold a spell.",
+        .. "%d from other bars. %d hold a spell or a macro that casts one.",
         PREFIX, #actionButtons, counts.blizzard, counts.library, counts.frame, withSpell))
     QueueBadgeUpdate()
+end
+
+local function Shown(value)
+    if not IsReadable(value) then return "<hidden>" end
+    return tostring(value):sub(1, 40)
+end
+
+-- Prints what ForeverRank can read about the tooltip under the mouse, for bug reports.
+local function DescribeTooltip()
+    if cacheDirty then ScanSpellbook() end
+    local version = C_AddOns and C_AddOns.GetAddOnMetadata and C_AddOns.GetAddOnMetadata(addonName, "Version")
+    local game, build = "?", "?"
+    if GetBuildInfo then game, build = GetBuildInfo() end
+    local measured, outside = 0, 0
+    for _, result in pairs(spellResults) do
+        measured = measured + 1
+        if insideInstance and not result.measuredInside then outside = outside + 1 end
+    end
+    print(string.format("%sv%s, game %s (%s), %s. In combat: %s. Inside an instance: %s. "
+        .. "Spells measured: %d, %d of them outside this instance.", PREFIX, Shown(version or "?"), Shown(game),
+        Shown(build), Shown(GetLocale and GetLocale()), tostring(InCombatLockdown() and true or false),
+        tostring(insideInstance), measured, outside))
+
+    local tooltip = GameTooltip
+    local data = tooltip and tooltip:IsShown() and tooltip.GetPrimaryTooltipData and tooltip:GetPrimaryTooltipData()
+    if type(data) ~= "table" then
+        print("  No game tooltip is showing. Hover a spell or an action button, then type /frank debug again.")
+        return
+    end
+    print(string.format("  Tooltip: type %s, id %s.", Shown(data.type), Shown(data.id)))
+    local lines = type(data.lines) == "table" and data.lines or {}
+    for index = 1, math.min(3, #lines) do
+        local line = type(lines[index]) == "table" and lines[index] or {}
+        print(string.format("  Line %d: type %s, nested %s / %s, text \"%s\" | \"%s\".", index, Shown(line.type),
+            Shown(line.tooltipType), Shown(line.tooltipID), Shown(line.leftText), Shown(line.rightText)))
+    end
+    local owner = tooltip:GetOwner()
+    if type(owner) == "table" then
+        local actionType, id, subType = ResolveButtonAction(owner)
+        print(string.format("  Owner: %s. Action: %s / %s / %s.", Shown(owner.GetName and owner:GetName()),
+            Shown(actionType), Shown(id), Shown(subType)))
+    end
+
+    local types, kind = Enum and Enum.TooltipDataType or {}, IsReadable(data.type) and data.type
+    local spellID
+    if kind and kind == types.Spell then
+        spellID = IsReadable(data.id) and data.id
+    elseif kind and kind == types.Macro then
+        spellID = GetMacroTooltipSpellID(tooltip, data)
+    end
+    if type(spellID) ~= "number" then
+        print("  ForeverRank found no spell for this tooltip.")
+        return
+    end
+    local name, _, rank = GetSpellMeta(spellID)
+    local description = GetHeadlessSpellDescription(spellID) or GetDescriptionFromLines(lines)
+    local stored = spellResults[spellID]
+    print(string.format("  Spell %d: %s %s. Mana cost: %s. Description understood: %s. Measured now: %s. Stored: %s.",
+        spellID, Shown(name), Shown(rank), Shown(GetManaCost(spellID)),
+        tostring(ParseSpellValues(description) ~= nil),
+        tostring(EvaluateSpell(spellID, description, snapshotCrit) ~= nil),
+        stored and (stored.measuredInside and "inside this instance" or "yes") or "no"))
+end
+
+local function PrintDebug()
+    local ok, problem = pcall(DescribeTooltip)
+    if not ok then print(PREFIX .. "Debug stopped: " .. tostring(problem)) end
 end
 
 -- Options ---------------------------------------------------------------------
 
 local OPTIONS = {
     {key = "showBadges", label = "Show rank badges on action buttons",
-        tooltip = "Adds an R# badge to ranked spells on Blizzard's bars and on bar addons such as "
-            .. "Bartender4 and PrimeBars. Green: most mana-efficient rank. Gold: highest rank. Grey: other ranks."},
+        tooltip = "Adds an R# badge to ranked spells, and to macros that cast one, on Blizzard's bars and on "
+            .. "bar addons such as Bartender4 and PrimeBars. Green: most mana-efficient rank. Gold: highest "
+            .. "rank. Grey: other ranks."},
     {key = "includeCrit", label = "Include estimated critical strikes",
         tooltip = "Scales eligible spells by your spell crit chance, assuming crits deal 150% of normal output."},
     {key = "showMinimapButton", label = "Show minimap button",
@@ -897,15 +1145,18 @@ end
 -- Events and commands ---------------------------------------------------------
 
 local eventFrame = CreateFrame("Frame")
-for _, event in ipairs({"ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "SPELLS_CHANGED",
+for _, event in ipairs({"ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "PLAYER_LEAVING_WORLD",
+        "LOADING_SCREEN_DISABLED", "SPELLS_CHANGED",
         "PLAYER_EQUIPMENT_CHANGED", "SPELL_TEXT_UPDATE", "SPELL_DATA_LOAD_RESULT",
         "TRAIT_CONFIG_UPDATED", "ACTIONBAR_SLOT_CHANGED", "ACTIONBAR_PAGE_CHANGED",
-        "UPDATE_BONUS_ACTIONBAR", "UPDATE_SHAPESHIFT_FORM", "PLAYER_REGEN_ENABLED"}) do
+        "UPDATE_BONUS_ACTIONBAR", "UPDATE_MACROS", "UPDATE_SHAPESHIFT_FORM", "PLAYER_REGEN_ENABLED"}) do
     eventFrame:RegisterEvent(event)
 end
 eventFrame:RegisterUnitEvent("UNIT_AURA", "player")
 eventFrame:RegisterUnitEvent("UNIT_STATS", "player")
 eventFrame:RegisterUnitEvent("UNIT_SPELL_HASTE", "player")
+-- Registering an event a game build does not know raises an error.
+pcall(eventFrame.RegisterEvent, eventFrame, "ADDON_RESTRICTION_STATE_CHANGED")
 eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2)
     if event == "ADDON_LOADED" then
         if arg1 == addonName then
@@ -917,11 +1168,27 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2)
         HookActionButtonLibraries()
         UpdateMinimapButton()
         ShowLanguageNotice()
+    elseif event == "PLAYER_LEAVING_WORLD" then
+        -- Whether this is an instance is unsettled until the next map has loaded.
+        zoning = true
+    elseif event == "LOADING_SCREEN_DISABLED" then
+        if zoning then
+            zoning = false
+            QueueSpellbookScan()
+        end
     elseif event == "PLAYER_ENTERING_WORLD" then
+        zoning = false
         QueueSpellbookScan()
         -- Bar addons may build their buttons late in the loading screen.
         QueueButtonDiscovery(1)
-    elseif event == "ACTIONBAR_SLOT_CHANGED" or event == "ACTIONBAR_PAGE_CHANGED" or event == "UPDATE_BONUS_ACTIONBAR" then
+    elseif event == "ADDON_RESTRICTION_STATE_CHANGED" then
+        -- Spell tooltips may only switch between their instance and open-world
+        -- numbers when the map's restriction does, after the arrival above.
+        local map = Enum and Enum.AddOnRestrictionType and Enum.AddOnRestrictionType.Map
+        if map ~= nil and arg1 == map then QueueSpellbookScan() end
+    elseif event == "ACTIONBAR_SLOT_CHANGED" or event == "ACTIONBAR_PAGE_CHANGED"
+            or event == "UPDATE_BONUS_ACTIONBAR" or event == "UPDATE_MACROS" then
+        -- A slot also changes when its macro's conditions pick another spell.
         QueueBadgeUpdate()
     elseif event == "PLAYER_REGEN_ENABLED" then
         if discoveryPending then DiscoverActionButtons() end
@@ -959,6 +1226,8 @@ SlashCmdList["FOREVERRANK"] = function(msg)
         OpenOptions()
     elseif cmd == "buttons" then
         PrintButtonReport()
+    elseif cmd == "debug" then
+        PrintDebug()
     elseif cmd == "help" then
         PrintHelp()
     else

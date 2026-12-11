@@ -37,15 +37,19 @@ local function newWorld(initialSpells, setup)
         healing = 0, damage = {}, critChance = 0, critReads = 0,
         actions = {}, prints = {}, bonusReads = 0,
         descReads = {}, hooks = {}, known = {}, secret = {}, tooltipLines = {}, loadRequests = {},
-        tooltipHooks = {},
+        tooltipHooks = {}, instance = false,
     }
     local env = setmetatable({}, {__index = _G})
     env._G = env
     env.SlashCmdList = {}
     env.Enum = {
-        TooltipDataType = {Spell = 1, Macro = 25}, SpellBookSpellBank = {Player = 0},
+        TooltipDataType = {Item = 0, Spell = 1, Macro = 25}, SpellBookSpellBank = {Player = 0},
+        TooltipDataLineType = {None = 0, SpellName = 13, NestedBlock = 19, SpellDescription = 34},
         SpellBookItemType = {Spell = 1, FutureSpell = 2, Flyout = 3},
     }
+    env.IsInInstance = function()
+        return state.instance == true, state.instance and "party" or "none"
+    end
     env.STANDARD_TEXT_FONT = "mock-font"
     env.table = setmetatable({wipe = function(t)
         for key in pairs(t) do t[key] = nil end
@@ -146,7 +150,7 @@ local function newWorld(initialSpells, setup)
     env.HasAction = function(slot) return state.actions[slot] ~= nil end
     env.GetActionInfo = function(slot)
         local action = state.actions[slot]
-        if type(action) == "table" then return action.type, action.id end
+        if type(action) == "table" then return action.type, action.id, action.subType end
         return "spell", action
     end
     env.hooksecurefunc = function(target, name, fn)
@@ -339,11 +343,29 @@ local function newWorld(initialSpells, setup)
     function world:gameTooltip()
         local tooltip = {lines = {}, shown = false}
         function tooltip:SetOwner(owner) self.owner = owner end
+        function tooltip:GetOwner() return self.owner end
         function tooltip:AddLine(text) self.lines[#self.lines + 1] = {text} end
         function tooltip:Show() self.shown = true end
         function tooltip:Hide() self.shown = false end
+        function tooltip:IsShown() return self.shown end
+        -- Tests set tooltip.data to what the game would be showing.
+        function tooltip:GetPrimaryTooltipData() return self.data end
         env.GameTooltip = tooltip
         return tooltip
+    end
+    -- Zoning fires the same event pair the client does around a loading screen.
+    -- state.inflated is for spell descriptions that read differently inside an instance.
+    function world:enterInstance()
+        self:event("PLAYER_LEAVING_WORLD")
+        state.instance, state.inflated = true, true
+        self:event("PLAYER_ENTERING_WORLD", false, false)
+        self:drainTimers()
+    end
+    function world:leaveInstance()
+        self:event("PLAYER_LEAVING_WORLD")
+        state.instance, state.inflated = false, false
+        self:event("PLAYER_ENTERING_WORLD", false, false)
+        self:drainTimers()
     end
     function world:slash(message)
         env.SlashCmdList.FOREVERRANK(message or "")
@@ -967,7 +989,7 @@ test("frame scans find bar addon buttons but skip pet, plain and forbidden frame
     end
     world:slash("buttons")
     equal(world:printed("Tracking 1 action buttons: 0 on Blizzard's main bars, 0 from LibActionButton, "
-        .. "1 from other bars. 1 currently hold a spell."), 1, "button report")
+        .. "1 from other bars. 1 hold a spell or a macro that casts one."), 1, "button report")
 end)
 
 test("button discovery during combat waits until combat ends", function()
@@ -1244,6 +1266,390 @@ test("the addon only creates its documented globals", function()
     for key in pairs(world.env) do
         if not world.preloadGlobals[key] then assert(allowed[key], "unexpected global: " .. tostring(key)) end
     end
+end)
+
+
+-- Instances -------------------------------------------------------------------
+
+-- Outside, the game's tooltip cuts a low rank's spell power. Inside an instance it
+-- leaves that cut out (state.inflated), so the low rank reads as the most efficient.
+local function penalisedRanks(world)
+    world:addSpell(1, "Touch", 1, function(state)
+        return "Heals a friendly target for " .. (state.inflated and 260 or 60) .. "."
+    end, 25)
+    world:addSpell(4, "Touch", 4, "Heals a friendly target for 500.", 185)
+    world:learn(1)
+    world:learn(4)
+end
+
+local function touchLeaders(world)
+    return world:private("GetSpellRankLeaders")("Touch")
+end
+
+-- Saved variables hold plain data only. Copying them is what a reload does.
+local function reloaded(value)
+    local kind = type(value)
+    if kind == "table" then
+        local copy = {}
+        for key, item in pairs(value) do copy[reloaded(key)] = reloaded(item) end
+        return copy
+    end
+    assert(kind == "number" or kind == "string" or kind == "boolean", "saved variables cannot hold a " .. kind)
+    return value
+end
+
+local function startInside(saved)
+    return function(world)
+        world.env.ForeverRankDB = saved
+        world.state.instance, world.state.inflated = true, true
+    end
+end
+
+test("the best rank stays the same inside an instance", function()
+    local world = newWorld()
+    penalisedRanks(world)
+    world.state.actions[1], world.state.actions[2] = 1, 4
+    local low, high = world:button("ActionButton1", 1), world:button("ActionButton2", 2)
+    world:scan()
+    equal(touchLeaders(world), "Rank 4", "best rank outside")
+    world:enterInstance()
+    local best, efficiency = touchLeaders(world)
+    equal(best, "Rank 4", "best rank inside the instance")
+    near(efficiency, 500 / 185, "efficiency inside the instance")
+    assert(low.foreverRankBadge.text:find("aaaaaa", 1, true), "the low rank keeps its grey badge")
+    assert(high.foreverRankBadge.text:find("00ff00", 1, true), "the best rank keeps its green badge")
+    local lowText = tooltipText(world:tooltip(1))
+    assert(lowText:find("2.40", 1, true) and not lowText:find("10.40", 1, true), "low rank efficiency from outside")
+    assert(lowText:find("Best Rank Known", 1, true) and lowText:find("Rank 4", 1, true), "low rank comparison")
+    assert(lowText:find("Using values measured outside this instance.", 1, true), "note on the differing tooltip")
+    local highText = tooltipText(world:tooltip(4))
+    assert(highText:find("Peak Mana Efficiency", 1, true), "best rank status")
+    assert(not highText:find("this instance", 1, true), "no note where the tooltip agrees")
+    world:slash("")
+    equal(world:printed("these are your values from outside it"), 1, "summary inside the instance")
+    world:leaveInstance()
+    equal(touchLeaders(world), "Rank 4", "best rank after leaving")
+    assert(not tooltipText(world:tooltip(1)):find("this instance", 1, true), "no note outside")
+    world:slash("")
+    equal(world:printed("these are your values from outside it"), 1, "no instance line in the summary outside")
+end)
+
+test("the outside measurement survives a reload inside an instance", function()
+    local first = newWorld()
+    penalisedRanks(first)
+    first:scan()
+    local second = newWorld(nil, startInside(reloaded(first.env.ForeverRankDB)))
+    penalisedRanks(second)
+    second:event("PLAYER_ENTERING_WORLD", false, true)
+    second:drainTimers()
+    local best, efficiency, _, _, count = touchLeaders(second)
+    equal(best, "Rank 4", "best rank after the reload")
+    near(efficiency, 500 / 185, "efficiency after the reload")
+    equal(count, 2, "ranks after the reload")
+end)
+
+test("without an outside measurement, instance readings are used and marked", function()
+    local world = newWorld(nil, startInside(nil))
+    penalisedRanks(world)
+    world:scan()
+    equal(touchLeaders(world), "Rank 1", "only instance readings exist")
+    assert(tooltipText(world:tooltip(1)):find("Measured inside this instance.", 1, true), "marked reading")
+    equal(world.env.ForeverRankDB.snapshot, nil, "instance readings are never saved")
+    world:leaveInstance()
+    equal(touchLeaders(world), "Rank 4", "best rank once measured outside")
+    assert(not tooltipText(world:tooltip(1)):find("this instance", 1, true), "no note outside")
+    world:enterInstance()
+    equal(touchLeaders(world), "Rank 4", "the next instance uses the outside measurement")
+end)
+
+test("a spell that cannot be read outside keeps its last measurement for the next instance", function()
+    local world = newWorld()
+    penalisedRanks(world)
+    world:scan()
+    world.state.spells[4].cost = 0 -- a buff makes the next cast free
+    world:event("UNIT_AURA", "player", {})
+    world:drainTimers()
+    local _, _, _, _, live = touchLeaders(world)
+    equal(live, 1, "the unreadable rank leaves the live comparison")
+    world:enterInstance()
+    local best, _, _, _, kept = touchLeaders(world)
+    equal(best, "Rank 4", "best rank from the last measurement")
+    equal(kept, 2, "ranks kept for the instance")
+end)
+
+test("the crit option still applies to measurements kept from outside", function()
+    local world = newWorld()
+    penalisedRanks(world)
+    world.state.critChance = 100
+    world:scan()
+    world.state.critChance, world.state.secret[55] = 55, true -- stats are hidden inside instances
+    world:enterInstance()
+    local _, withCrit = touchLeaders(world)
+    near(withCrit, 750 / 185, "crit chance from outside")
+    world:slash("crit")
+    world:drainTimers()
+    local _, withoutCrit = touchLeaders(world)
+    near(withoutCrit, 500 / 185, "crit option off inside the instance")
+    world:slash("crit")
+    world:drainTimers()
+    local _, again = touchLeaders(world)
+    near(again, 750 / 185, "crit option back on")
+end)
+
+test("a saved snapshot from another format or language is ignored", function()
+    local source = newWorld()
+    penalisedRanks(source)
+    source:scan()
+    local spoilers = {
+        ["another format"] = function(db) db.snapshot.format = 0 end,
+        ["another language"] = function(db) db.snapshot.locale = "deDE" end,
+        ["no spells"] = function(db) db.snapshot.spells = "none" end,
+    }
+    for label, spoil in pairs(spoilers) do
+        local saved = reloaded(source.env.ForeverRankDB)
+        spoil(saved)
+        local world = newWorld(nil, startInside(saved))
+        penalisedRanks(world)
+        world:scan()
+        equal(touchLeaders(world), "Rank 1", label)
+    end
+end)
+
+test("a damaged saved measurement is read again and marked", function()
+    local source = newWorld()
+    penalisedRanks(source)
+    source:scan()
+    local spoilers = {
+        ["a missing number"] = function(spells) spells[4].manaCost = nil end,
+        ["a free spell"] = function(spells) spells[4].manaCost = 0 end,
+        ["a negative amount"] = function(spells) spells[4].directAvg = -1 end,
+        ["text for a rank number"] = function(spells) spells[4].rankNum = "four" end,
+        ["no measurement"] = function(spells) spells[4] = "Rank 4" end,
+    }
+    for label, spoil in pairs(spoilers) do
+        local saved = reloaded(source.env.ForeverRankDB)
+        spoil(saved.snapshot.spells)
+        local world = newWorld(nil, startInside(saved))
+        penalisedRanks(world)
+        world:scan()
+        local _, _, _, _, count = touchLeaders(world)
+        equal(count, 2, label .. ": ranks")
+        assert(tooltipText(world:tooltip(4)):find("Measured inside this instance.", 1, true), label .. ": marked")
+        assert(tooltipText(world:tooltip(1)):find("Using values measured outside", 1, true), label .. ": kept rank")
+    end
+end)
+
+test("spells unlearned since the last measurement stay out of an instance's comparison", function()
+    local world = newWorld()
+    penalisedRanks(world)
+    world:scan()
+    table.remove(world.state.book, 2)
+    world:enterInstance()
+    local best, _, _, _, count = touchLeaders(world)
+    equal(best, "Rank 1", "remaining rank")
+    equal(count, 1, "ranks inside the instance")
+end)
+
+test("a map with addon restrictions counts as an instance", function()
+    local world = newWorld(nil, function(w)
+        w.env.Enum.AddOnRestrictionType = {Combat = 0, Map = 4}
+        w.env.C_RestrictedActions = {IsAddOnRestrictionActive = function(kind)
+            return kind == 4 and w.state.restrictedMap == true
+        end}
+    end)
+    penalisedRanks(world)
+    world:scan()
+    world.state.restrictedMap, world.state.inflated = true, true
+    world:event("UNIT_AURA", "player", {})
+    world:drainTimers()
+    equal(touchLeaders(world), "Rank 4", "best rank on the restricted map")
+end)
+
+test("spells are measured again when the map's addon restriction changes", function()
+    local world = newWorld(nil, function(w)
+        w.env.Enum.AddOnRestrictionType = {Combat = 0, Map = 4}
+    end)
+    penalisedRanks(world)
+    world:scan()
+    equal(world:registered("ADDON_RESTRICTION_STATE_CHANGED"), true, "restriction event registration")
+    -- Tooltips that still read as they did inside the instance just after leaving it.
+    world.state.inflated = true
+    world:event("UNIT_AURA", "player", {})
+    world:drainTimers()
+    equal(touchLeaders(world), "Rank 1", "best rank read from the instance's numbers")
+    world.state.inflated = false
+    world:event("ADDON_RESTRICTION_STATE_CHANGED", 0, 0)
+    world:drainTimers()
+    equal(touchLeaders(world), "Rank 1", "a combat restriction measures nothing")
+    world:event("ADDON_RESTRICTION_STATE_CHANGED", 4, 0)
+    world:drainTimers()
+    equal(touchLeaders(world), "Rank 4", "best rank once the map's restriction ended")
+    near(world.env.ForeverRankDB.snapshot.spells[1].directAvg, 60, "saved measurement")
+end)
+
+test("a game build without the restriction event still loads", function()
+    local world = newWorld(nil, function(w)
+        local createFrame = w.env.CreateFrame
+        w.env.CreateFrame = function(...)
+            local frame = createFrame(...)
+            local register = frame.RegisterEvent
+            function frame:RegisterEvent(event)
+                if event == "ADDON_RESTRICTION_STATE_CHANGED" then error("unknown event") end
+                return register(self, event)
+            end
+            return frame
+        end
+    end)
+    penalisedRanks(world)
+    world:scan()
+    equal(world:registered("ADDON_RESTRICTION_STATE_CHANGED"), false, "restriction event registration")
+    equal(touchLeaders(world), "Rank 4", "best rank")
+end)
+
+test("nothing is measured between leaving one map and arriving on the next", function()
+    local world = newWorld()
+    penalisedRanks(world)
+    world:scan()
+    world:event("PLAYER_LEAVING_WORLD")
+    world.state.inflated = true -- tooltips change before the client reports the instance
+    world:event("UNIT_AURA", "player", {})
+    world:drainTimers()
+    near(world.env.ForeverRankDB.snapshot.spells[1].directAvg, 60, "saved measurement while zoning")
+    world.state.instance = true
+    world:event("PLAYER_ENTERING_WORLD", false, false)
+    world:drainTimers()
+    equal(touchLeaders(world), "Rank 4", "best rank after arriving")
+end)
+
+test("measuring resumes after a loading screen without an arrival event", function()
+    local world = newWorld()
+    penalisedRanks(world)
+    world:scan()
+    world:event("PLAYER_LEAVING_WORLD")
+    world.state.spells[4].desc = "Heals a friendly target for 800."
+    world:event("LOADING_SCREEN_DISABLED")
+    world:drainTimers()
+    local _, efficiency = touchLeaders(world)
+    near(efficiency, 800 / 185, "efficiency measured after the loading screen")
+end)
+
+-- Macros, as this client reports them --------------------------------------------
+
+-- The tooltip data of a #showtooltip macro: a nested block naming what it shows,
+-- then that spell's own lines.
+local function showTooltipMacro(spellID, name, rank, description)
+    return {type = 25, id = 4, hasDynamicData = true, lines = {
+        {type = 19, tooltipType = 1, tooltipID = spellID, leftText = "", lineIndex = 0},
+        {type = 13, leftText = name, rightText = rank, lineIndex = 1},
+        {type = 0, leftText = "50 Mana", rightText = "40 yd range", lineIndex = 2},
+        {type = 0, leftText = "1.5 sec cast", rightText = "", lineIndex = 3},
+        {type = 34, leftText = description, lineIndex = 4, wrapText = true},
+    }}
+end
+
+test("macro buttons show the rank of the spell their macro casts", function()
+    local world = newWorld()
+    twoRanks(world)
+    world.env.GetMacroSpell = function(macro) return (macro == 7 or macro == 1) and 1 or nil end
+    world.state.actions[1] = {type = "macro", id = 2, subType = "spell"} -- this client names the spell
+    world.state.actions[2] = {type = "macro", id = 7}                    -- clients without a subType name the macro
+    world.state.actions[3] = {type = "macro", id = 1, subType = "item"}  -- an item's ID is not a spell's
+    world.state.actions[4] = {type = "macro", id = 1, subType = "MACRO"}
+    local buttons = {}
+    for slot = 1, 4 do buttons[slot] = world:button("ActionButton" .. slot, slot) end
+    world:scan()
+    assert(buttons[1].foreverRankBadge.text:find("R2", 1, true), "named spell badge")
+    assert(buttons[2].foreverRankBadge.text:find("R1", 1, true), "named macro badge")
+    equal(buttons[3].foreverRankBadge, nil, "item macro badge")
+    equal(buttons[4].foreverRankBadge, nil, "other macro badge")
+    world:slash("buttons")
+    equal(world:printed("2 hold a spell or a macro that casts one."), 1, "button report counts macros")
+end)
+
+test("a #showtooltip macro is read from its nested spell block", function()
+    local world = newWorld()
+    twoRanks(world)
+    world:scan()
+    local text = tooltipText(world:macroTooltip(
+        showTooltipMacro(2, "Badge Heal", "Rank 2", "Heals the target for 150.")))
+    assert(text:find("ForeverRank", 1, true) and text:find("0.75", 1, true), "macro efficiency")
+    assert(text:find("Best Rank Known", 1, true) and text:find("Rank 1", 1, true), "macro comparison")
+end)
+
+test("a macro that shows an item is left alone", function()
+    local world = newWorld()
+    twoRanks(world)
+    world:scan()
+    world.state.actions[7] = {type = "macro", id = 1, subType = "spell"}
+    local owner = world:button("ActionButton7", 7)
+    local data = showTooltipMacro(1, "Hearthstone", nil, "Use: Returns you home.")
+    data.lines[1].tooltipType = 0 -- an item whose ID is also a spell's
+    equal(#world:macroTooltip(data, owner).lines, 0, "item macro lines")
+end)
+
+test("the hovered button names its macro's spell when the tooltip does not", function()
+    local world = newWorld()
+    twoRanks(world)
+    world:scan()
+    world.state.actions[7] = {type = "macro", id = 2, subType = "spell"}
+    local owner = world:button("ActionButton7", 7)
+    local text = tooltipText(world:macroTooltip(
+        {type = 25, id = 9, lines = {{type = 0, leftText = "Heal Macro", lineIndex = 1}}}, owner))
+    assert(text:find("0.75", 1, true), "efficiency of the macro's spell")
+    assert(text:find("Best Rank Known", 1, true) and text:find("Rank 1", 1, true), "comparison for the macro's spell")
+end)
+
+test("a macro tooltip with hidden details is matched by its own text", function()
+    local world = newWorld()
+    twoRanks(world)
+    world:scan()
+    local hidden = {}
+    world.state.secret[hidden] = true
+    local data = showTooltipMacro(hidden, "Badge Heal", "Rank 2", "Heals the target for 150.")
+    data.lines[1].tooltipType = hidden
+    assert(tooltipText(world:macroTooltip(data)):find("0.75", 1, true), "spell matched by name and rank")
+    data.lines[2].rightText = "Rank 1"
+    assert(tooltipText(world:macroTooltip(data)):find("Peak Mana Efficiency", 1, true), "the named rank, not the highest")
+    data.lines[2].rightText = nil
+    assert(tooltipText(world:macroTooltip(data)):find("0.75", 1, true), "without a rank, the highest one")
+    local unreadable = setmetatable({}, {__index = function() error("this frame cannot be read") end})
+    assert(tooltipText(world:macroTooltip(data, unreadable)):find("0.75", 1, true), "an owner that cannot be read")
+    data.lines[2].leftText = "Unknown Spell"
+    equal(#world:macroTooltip(data).lines, 0, "a spell that is not learned")
+    world.env.GetMacroSpell = function(macro) return macro == "MyHeal" and 1 or nil end
+    local plain = {type = 25, id = 3, lines = {{type = 0, leftText = "MyHeal", lineIndex = 1}}}
+    assert(tooltipText(world:macroTooltip(plain)):find("Peak Mana Efficiency", 1, true), "macro matched by its name")
+end)
+
+test("/frank debug describes the tooltip under the mouse", function()
+    local world = newWorld(nil, function(w) w.tip = w:gameTooltip() end)
+    twoRanks(world)
+    world:scan()
+    world:slash("debug")
+    equal(world:printed("In combat: false. Inside an instance: false. Spells measured: 2, 0 of them outside"), 1, "state")
+    equal(world:printed("No game tooltip is showing."), 1, "no tooltip")
+    world.state.actions[7] = {type = "macro", id = 2, subType = "spell"}
+    world.tip.owner = world:button("ActionButton7", 7, {frame = true})
+    world.tip.data = showTooltipMacro(2, "Badge Heal", "Rank 2", "Heals the target for 150.")
+    world.tip.shown = true
+    world:slash("debug")
+    equal(world:printed("Tooltip: type 25, id 4."), 1, "tooltip facts")
+    equal(world:printed("Line 1: type 19, nested 1 / 2, text \"\" | \"nil\"."), 1, "nested block")
+    equal(world:printed("Line 2: type 13, nested nil / nil, text \"Badge Heal\" | \"Rank 2\"."), 1, "name line")
+    equal(world:printed("Owner: ActionButton7. Action: macro / 2 / spell."), 1, "owner action")
+    equal(world:printed("Spell 2: Badge Heal Rank 2. Mana cost: 200. Description understood: true. "
+        .. "Measured now: true. Stored: yes."), 1, "spell facts")
+    local hidden = {}
+    world.state.secret[hidden] = true
+    world.tip.data.id, world.tip.data.lines[1].tooltipID = hidden, hidden
+    world:slash("debug")
+    equal(world:printed("Tooltip: type 25, id <hidden>."), 1, "hidden id")
+    equal(world:printed("nested 1 / <hidden>"), 1, "hidden nested id")
+    equal(world:printed("Spell 2: Badge Heal Rank 2."), 2, "spell still found through the button")
+    equal(world:printed("Debug stopped"), 0, "hidden values raise no error")
+    world.tip.GetOwner = function() error("forbidden frame") end
+    world:slash("debug")
+    equal(world:printed("Debug stopped"), 1, "errors are reported instead of raised")
 end)
 
 local failures = 0

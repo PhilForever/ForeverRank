@@ -1,5 +1,17 @@
 # ForeverRank
 
+## v0.4.1
+
+### Fixed
+
+- The best rank no longer changes when you enter a dungeon, raid or battleground. In dungeons the game's own spell tooltips appear to leave out the low-rank spell power penalty, which made Rank 1 look like the most efficient rank. ForeverRank now measures your spells outside instances only and keeps showing those values inside. They are saved with your character, so a reload inside an instance keeps them.
+- Macro tooltips on action bars now find the macro's spell from the tooltip itself, from the action button, or from the spell name and rank the tooltip shows, whichever the game provides.
+
+### New
+
+- Macros on your action bars get the rank badge of the spell they cast.
+- `/frank debug` describes the tooltip under your mouse, for bug reports.
+
 ## v0.4.0
 
 ### New
