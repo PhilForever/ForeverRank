@@ -1,5 +1,16 @@
 # ForeverRank
 
+## v0.6.0
+
+### New
+
+- ForeverRank now works in every language of the Forever client, not only English: German, Spanish (Spain and Latin America), French, Brazilian Portuguese, Russian, Korean, and Simplified and Traditional Chinese. Tooltips, rank badges, `/frank` and the rank window show the same numbers there as on an English client. ForeverRank's own labels are still in English.
+
+### Changed
+
+- The message at login about an unsupported game language now only appears for a language ForeverRank has no data for.
+- `/frank debug` also shows, on clients in another language, how the numbers of the spell's description were read.
+
 ## v0.5.0
 
 ### New

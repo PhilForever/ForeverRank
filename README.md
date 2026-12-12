@@ -51,7 +51,7 @@ What this means inside an instance:
 
 ## Estimates and supported effects
 
-Supported English (`enUS`) descriptions include direct healing or damage, periodic totals, direct-plus-periodic effects, shields, and simple tick-based channels. Channelled spells use their full channel duration for output per cast second; ForeverRank recognises them from known spell families and from the "Channeled" line on the spell's own tooltip. Instant periodic effects use the global cooldown instead. Periodic output per duration second is an average, not the amount of an individual tick.
+Supported descriptions include direct healing or damage, periodic totals, direct-plus-periodic effects, shields, and simple tick-based channels. Channelled spells use their full channel duration for output per cast second; ForeverRank recognises them from known spell families and from the "Channeled" line on the spell's own tooltip. Instant periodic effects use the global cooldown instead. Periodic output per duration second is an average, not the amount of an individual tick.
 
 Optional crit estimation assumes critical hits produce **150%** of normal output. It applies to direct effects and selected periodic spell families, including Renew, Rejuvenation, Tranquility, Wild Growth, Riptide, and supported drains. Shields and unknown periodic families receive no crit adjustment. Spell-specific crit bonuses, conditional talents, triggered effects, hit chance, resistance, haste, and overhealing are not modeled, so these values are estimates. [Blizzard's beta notes](https://us.forums.blizzard.com/en/wow/t/wow-forever-beta-development-notes-%E2%80%93-updated-october-8/2360696/1) document several periodic crit changes; [the Warlock deep dive](https://worldofwarcraft.blizzard.com/en-us/news/24310968) describes drain crit bonuses.
 
@@ -65,7 +65,15 @@ WoW: Forever gives ranks far below your level less benefit from Spell Damage and
 
 ### Languages
 
-Spell numbers are read from English (`enUS`/`enGB`) game text. On other game languages, tooltips and badges stay empty, and ForeverRank says so once per character at login.
+ForeverRank works in every language the Forever client has: English, German, Spanish (Spain and Latin America), French, Brazilian Portuguese, Russian, Korean, and Simplified and Traditional Chinese. The numbers are the same in all of them. ForeverRank's own labels, such as **Best Rank Known**, are in English everywhere.
+
+English descriptions are read by their wording. The other languages word things differently and put the numbers in a different order: German says "Heals the target for 15 sec by 45" where English says "Heals the target of 45 damage over 15 sec". So for those languages `ForeverRank_Shapes.lua` lists, for each spell, which number in its description is the amount, which is the duration, and so on. That file is generated from the game's own text, and holds positions and spell IDs only (see [`tools/README.md`](tools/README.md)).
+
+Three things follow from that:
+
+- A spell gets the same reading in every language as in English, including where the English reading is imperfect.
+- A description is only read when its numbers match what the file expects: how many there are and which of them are percentages. A description the game has changed in a patch, or changes through a talent in a way the file does not know, gets no ForeverRank lines until the file is regenerated for the new build. `/frank debug` shows what was expected and what was found.
+- In a language the file does not cover, tooltips and badges stay empty, and ForeverRank says so once per character at login.
 
 ## Options
 
@@ -103,4 +111,4 @@ Alternatively, install the optional Python dependency with `python -m pip instal
 python tests/run.py
 ```
 
-The suite checks parser totals, rank membership, refresh behavior, the measurements kept for instances, badge discovery on Blizzard and bar-addon buttons, macro and channel handling, the rank window, and the options with controlled client mocks. The window's widgets are strict mocks: they only have the methods listed in `tests/widgets.lua`, which is generated from the game client's own API documentation, so a call the client does not have fails a test. It does not replace in-game validation of tooltip values, combat restrictions, or every spell's mechanics.
+The suite checks parser totals, rank membership, refresh behavior, the measurements kept for instances, badge discovery on Blizzard and bar-addon buttons, macro and channel handling, the rank window, the options, and the other client languages with controlled client mocks. The language tests read Flash of Light as the game shows it in each of the nine languages, and load the shipped `ForeverRank_Shapes.lua` the way the client does. The window's widgets are strict mocks: they only have the methods listed in `tests/widgets.lua`, which is generated from the game client's own API documentation, so a call the client does not have fails a test. It does not replace in-game validation of tooltip values, combat restrictions, or every spell's mechanics.

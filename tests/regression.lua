@@ -13,6 +13,13 @@ if not source then
     source = source:gsub("^\239\187\191", "")
 end
 assert(loadstring(source, "@ForeverRank.lua"))
+-- ForeverRank_Shapes.lua, the file the client loads before ForeverRank.lua.
+local shapesSource = FOREVERRANK_SHAPES_SOURCE
+if not shapesSource then
+    local file = assert(io.open("ForeverRank_Shapes.lua", "rb"))
+    shapesSource = file:read("*a")
+    file:close()
+end
 
 local function equal(actual, expected, label)
     assert(actual == expected, string.format("%s: expected %s, got %s",
@@ -614,7 +621,9 @@ local function newWorld(initialSpells, setup)
     for key in pairs(env) do world.preloadGlobals[key] = true end
     local chunk = assert(loadstring(source, "@ForeverRank.lua"))
     setfenv(chunk, env)
-    chunk("ForeverRank", {})
+    -- world.addon is the table the client hands to every file of the addon; false hands it nothing.
+    if world.addon == nil then world.addon = {} end
+    chunk("ForeverRank", world.addon or nil)
     world:event("ADDON_LOADED", "ForeverRank")
     return world
 end
@@ -623,6 +632,41 @@ end
 local function strictWorld(setup)
     return newWorld(nil, function(w)
         w.kit = strictWidgets(w)
+        if setup then setup(w) end
+    end)
+end
+
+-- What ForeverRank_Shapes.lua hands the addon, loaded as the client loads it.
+local function shippedShapes()
+    local addon = {}
+    local chunk = assert(loadstring(shapesSource, "@ForeverRank_Shapes.lua"))
+    setfenv(chunk, {})
+    chunk("ForeverRank", addon)
+    return addon.shapes
+end
+
+-- The client's own formats for durations of a minute and longer (GlobalStrings of build 71346).
+local LONG_DURATIONS = {
+    deDE = {"%.1F Min.", "%.1f |4Stunde:Stunden;", "%.1f |4Tag:Tage;"},
+    esES = {"%.1F min", "%.1f |4hora:horas;", "%.1f |4día:días;"},
+    esMX = {"%.1f min", "%.1f |4hora:horas;", "%.1f |4día:días;"},
+    frFR = {"%.1f min", "%.1f |4heure:heures;", "%.1f |4jour:jours;"},
+    ptBR = {"%.1f min", "%.1f |4hora:horas;", "%.1f |4dia:dias;"},
+    ruRU = {"%.1f мин", "%.1f ч", "%.1f д"},
+    koKR = {"%.1f분", "%.1f시간", "%.1f일"},
+    zhCN = {"%.1f分钟", "%.1f小时", "%.1f天"},
+    zhTW = {"%.1f分鐘", "%.1f|4小時:小時;", "%.1f|4天:天;"},
+}
+
+-- A client in another language. shapes is {[locale] = packed shapes}; without it
+-- the world gets the shapes the addon ships.
+local function localWorld(locale, shapes, setup)
+    return newWorld(nil, function(w)
+        w.env.GetLocale = function() return locale end
+        local formats = LONG_DURATIONS[locale] or {}
+        w.env.SPELL_DURATION_MIN, w.env.SPELL_DURATION_HOURS, w.env.SPELL_DURATION_DAYS =
+            formats[1], formats[2], formats[3]
+        w.addon = {shapes = shapes or shippedShapes()}
         if setup then setup(w) end
     end)
 end
@@ -1445,17 +1489,21 @@ test("no minimap button is made when the option is off or there is no minimap", 
     equal(world.env.ForeverRankMinimapButton, nil, "minimap button option off")
 end)
 
-test("non-English clients get a one-time language notice", function()
+test("clients in a language without shapes get a one-time notice", function()
     local world = newWorld(nil, function(w) w.env.GetLocale = function() return "esES" end end)
     world:event("PLAYER_LOGIN")
-    equal(world:printed("(esES) is not supported yet"), 1, "login notice")
+    equal(world:printed("does not know your game language (esES) yet"), 1, "login notice")
     world:event("PLAYER_LOGIN")
-    equal(world:printed("(esES) is not supported yet"), 1, "notice is not repeated")
+    equal(world:printed("does not know your game language (esES) yet"), 1, "notice is not repeated")
     world:slash("")
     equal(world:printed("No supported multi-rank"), 1, "empty summary")
-    local english = newWorld(nil, function(w) w.env.GetLocale = function() return "enUS" end end)
-    english:event("PLAYER_LOGIN")
-    equal(english:printed("not supported yet"), 0, "no notice on English clients")
+    equal(world:printed("does not know your game language (esES) yet"), 2, "the summary says why it is empty")
+    for _, locale in ipairs({"enUS", "enGB", "enCN"}) do
+        local english = newWorld(nil, function(w) w.env.GetLocale = function() return locale end end)
+        english:event("PLAYER_LOGIN")
+        english:slash("")
+        equal(english:printed("game language"), 0, "no notice on English clients: " .. locale)
+    end
 end)
 
 test("saved settings from 0.3.x keep their values", function()
@@ -2140,7 +2188,8 @@ test("the rank window explains an empty list", function()
     equal(world.env.ForeverRankWindow.footer.text, "No supported healing or damage spells found yet.", "empty footer")
     local spanish = strictWorld(function(w) w.env.GetLocale = function() return "esES" end end)
     spanish:slash("window")
-    assert(spanish.env.ForeverRankWindow.footer.text:find("(esES) is not supported yet", 1, true), "language footer")
+    assert(spanish.env.ForeverRankWindow.footer.text:find("does not know your game language (esES) yet", 1, true),
+        "language footer")
     local fighting = strictWorld()
     penalisedRanks(fighting)
     fighting.state.combat = true
@@ -2318,6 +2367,434 @@ test("the minimap button and the badges only use what the client's widgets have"
     minimapButton.scripts.OnClick(minimapButton, "LeftButton")
     equal(world.env.ForeverRankWindow and world.env.ForeverRankWindow.shown, true, "a click opens the rank window")
 end)
+
+-- Other client languages ---------------------------------------------------------
+-- The sample descriptions are the client's own text: Flash of Light as captured
+-- from the game in each language, the others as the build's templates read with
+-- the spells' numbers.
+
+local function numbersOf(world, text)
+    local values, marks = world:private("ReadNumbers")(text)
+    return table.concat(values, " "), marks
+end
+
+test("numbers are read in every notation the client's languages use", function()
+    local world = localWorld("deDE")
+    local function check(text, values, marks)
+        local gotValues, gotMarks = numbersOf(world, text)
+        equal(gotValues, values, "numbers in: " .. text)
+        equal(gotMarks, marks, "marks in: " .. text)
+    end
+    check("Heilt ein befreundetes Ziel um 67 bis 76 Punkt(e).", "67 76", "nn")
+    check("대상의 생명력을 67~76만큼", "67 76", "nn")
+    check("恢复67到76点生命值。", "67 76", "nn")
+    check("на 67 - 76 ед.", "67 76", "nn")
+    check("Wirken in 1,5 Sek.", "1.5", "n")
+    check("1.5 sec cast", "1.5", "n")
+    check("0,25 Punkte", "0.25", "n")
+    check("um 1.234 bis 2.345.678 Punkte", "1234 2345678", "nn")
+    check("for 1,234 to 2,345,678 damage", "1234 2345678", "nn")
+    check("de 1\194\160234 points", "1234", "n")
+    check("de 1\226\128\175234 points", "1234", "n")
+    check("de 1 234 points", "1 234", "nn")
+    check("12345,678", "12345 678", "nn")
+    check("1,2345", "1 2345", "nn")
+    check("um 40% für 5 Sek.", "40 5", "%n")
+    check("de 40 % pendant 5 s", "40 5", "%n")
+    check("de 40\194\160% pendant 5 s", "40 5", "%n")
+    check("de 40\226\128\175% pendant 5 s", "40 5", "%n")
+    check("降低40％，持续5秒", "40 5", "%n")
+    check("Heilt um 100. Dauert 5 Sek.", "100 5", "nn")
+    check("Heilt um 100.5 Sek.", "100.5", "n")
+    check("|cffffffff12|r von |cff00ff0034|r", "12 34", "nn")
+    check("|cnCOLOR_2:12|r Punkte", "12", "n")
+    check("|TInterface\\Icons\\Spell_Holy_Heal02:16|t 5 Punkte", "5", "n")
+    check("|Hspell:19939|h[Lichtblitz]|h heilt um 5", "5", "n")
+    -- Grammar marks are still in the text when an addon reads it; the client resolves them when drawing.
+    check("H\195\164lt 2 |4Stunde:Stunden; lang an und heilt um 5", "2 5", "nn")
+    check("\208\154\208\190\208\188\208\191\208\187\208\181\208\186\209\130 (2 |4\208\176:\208\177:\208\178;): +22", "2 22", "nn")
+    check("9\235\182\132|1\236\157\180;\234\176\128; \236\167\128\235\130\152\235\169\180 5", "9 5", "nn")
+    check("inflige 5 points |2 d\195\169g\195\162ts", "5", "n")
+    check("\208\189\208\176\208\189\208\190\209\129\208\184\209\130 |3-6(\209\131\209\128\208\190\208\189) 7", "7", "n")
+    check("Keine Zahlen.", "", "")
+end)
+
+local FLASH_OF_LIGHT = {
+    deDE = "Heilt ein befreundetes Ziel um 67 bis 76 Punkt(e).",
+    esES = "Cura un objetivo amigo en 67 a 76 p.",
+    esMX = "Sana un objetivo amistoso en 67 a 76 p.",
+    frFR = "Rend 67 à 76 points de vie à une cible alliée.",
+    ptBR = "Cura 67 a 76 pontos de vida de um alvo aliado.",
+    ruRU = "Исцеление дружественной цели на 67 - 76 ед.",
+    koKR = "대상의 생명력을 67~76만큼 회복시킵니다.",
+    zhCN = "治疗友方目标，恢复67到76点生命值。",
+    zhTW = "治療友方目標，恢復67到76點生命力。",
+}
+local RANK_TWO = {deDE = "Rang 2", esES = "Rango 2", esMX = "Rango 2", frFR = "Rang 2", ptBR = "Grau 2",
+    ruRU = "Уровень 2", koKR = "2 레벨", zhCN = "等级 2", zhTW = "等級 2"}
+
+test("Flash of Light as the game shows it is read in every language", function()
+    for locale, description in pairs(FLASH_OF_LIGHT) do
+        local world = localWorld(locale)
+        local parsed = assert(world:private("ParseSpellValues")(description, 19939), "not read in " .. locale)
+        equal(parsed.kind, "HEAL", "kind in " .. locale)
+        equal(parsed.mode, "DIRECT", "mode in " .. locale)
+        near(parsed.directAvg, 71.5, "amount in " .. locale)
+        equal(parsed.dotAvg, 0, "no periodic part in " .. locale)
+        -- The whole way: spell book, rank, cost, tooltip.
+        world:addSpell(19939, "Flash", 2, description, 50)
+        world.state.spells[19939].rank = RANK_TWO[locale]
+        world:learn(19939)
+        world:scan()
+        local result = world:evaluate(19939)
+        equal(result.rankNum, 2, "rank number in " .. locale)
+        near(result.basePerMana, 1.43, "healing per mana in " .. locale)
+        local text = tooltipText(world:tooltip(19939))
+        assert(text:find("ForeverRank", 1, true) and text:find("1.43", 1, true), "tooltip in " .. locale .. ": " .. text)
+        world:event("PLAYER_LOGIN")
+        equal(world:printed("game language"), 0, "no language notice in " .. locale)
+    end
+end)
+
+test("each language's word order is followed", function()
+    local renew = {
+        deDE = "Heilt das Ziel 15 Sek. lang um 45 Schadenspunkt(e).",
+        esES = "Cura el objetivo en 45 p. de daño durante 15 s.",
+        frFR = "Rend 45 points de vie à la cible en 15 s.",
+        ruRU = "Излечение цели на 45 ед. в течение 15 сек.",
+        koKR = "15초에 걸쳐 대상의 생명력을 총 45만큼 회복시킵니다.",
+        zhCN = "治疗目标，在15秒内恢复总计45点生命值。",
+    }
+    for locale, description in pairs(renew) do
+        local parsed = assert(localWorld(locale):private("ParseSpellValues")(description, 139), "Renew in " .. locale)
+        equal(parsed.kind .. " " .. parsed.mode, "HEAL PERIODIC", "Renew in " .. locale)
+        equal(parsed.dotAvg, 45, "Renew's total in " .. locale)
+        equal(parsed.duration, 15, "Renew's duration in " .. locale)
+        equal(parsed.directAvg, 0, "Renew has no direct part in " .. locale)
+    end
+    local german = localWorld("deDE"):private("ParseSpellValues")
+    local regrowth = assert(german("Heilt ein befreundetes Ziel um 89 bis 103 und über 21 Sek. um weitere 91.", 8936))
+    equal(regrowth.mode, "HYBRID", "Regrowth")
+    equal(regrowth.directAvg, 96, "Regrowth's direct part")
+    equal(regrowth.dotAvg, 91, "Regrowth's periodic part")
+    equal(regrowth.duration, 21, "Regrowth's duration")
+    local fireball = assert(german("Schleudert eine glühende Kugel hinaus, die 15 bis 23 Punkt(e) Feuerschaden sowie 4 Sek. "
+        .. "lang 2 Punkt(e) zusätzlichen Feuerschaden verursacht.", 133))
+    equal(fireball.kind .. " " .. fireball.mode, "DAMAGE HYBRID", "Fireball")
+    equal(fireball.directAvg, 19, "Fireball's direct part")
+    equal(fireball.dotAvg, 2, "Fireball's periodic part")
+    equal(fireball.duration, 4, "Fireball's duration")
+    local burn = assert(german("Entzieht dem Ziel 199 bis 211 Punkte Mana. Für jeden auf diese Weise entzogenen "
+        .. "Manapunkt erleidet das Ziel 0,5 Punkte Schattenschaden.", 8129))
+    equal(burn.kind, "DAMAGE", "Mana Burn")
+    near(burn.directAvg, 102.5, "Mana Burn deals half of what it drains")
+    local shield = assert(german("Nutzt die Seelenkraft des Gruppenmitglieds zum Abschirmen und absorbiert dabei 48 Punkt(e) "
+        .. "Schaden. Hält 30 Sek. lang an. Nachdem das Ziel einmal abgeschirmt wurde, kann es 15 Sek. lang nicht "
+        .. "wieder abgeschirmt werden.", 17))
+    equal(shield.kind .. " " .. shield.mode, "HEAL ABSORB", "Power Word: Shield")
+    equal(shield.directAvg, 48, "the shield's size")
+end)
+
+test("periodic amounts given per tick are multiplied out", function()
+    local german = localWorld("deDE"):private("ParseSpellValues")
+    local tranquility = assert(german("Regeneriert 10 Sek. lang alle 2 Sek. 91 Gesundheit aller Gruppenmitglieder "
+        .. "innerhalb von 20 Metern. Der Druide muss diesen Zauber kanalisieren, um ihn aufrechtzuerhalten.", 740))
+    equal(tranquility.kind .. " " .. tranquility.mode, "HEAL PERIODIC", "Tranquility")
+    equal(tranquility.dotAvg, 455, "five ticks of 91")
+    equal(tranquility.duration, 10, "Tranquility's duration")
+    equal(tranquility.isChanneled, true, "Tranquility is channelled")
+    equal(tranquility.isAoE, true, "Tranquility heals the party")
+    local french = localWorld("frFR"):private("ParseSpellValues")
+    local missiles = assert(french("Lance des projectiles des arcanes sur l'ennemi et inflige 25 points de dégâts "
+        .. "des Arcanes toutes les secondes pendant 3 s.", 5143))
+    equal(missiles.kind .. " " .. missiles.mode, "DAMAGE PERIODIC", "Arcane Missiles")
+    equal(missiles.dotAvg, 75, "three ticks of 25")
+    equal(missiles.duration, 3, "Arcane Missiles' duration")
+    -- A tick can be a range, and the interval a fixed number of seconds.
+    local world = localWorld("deDE", {deDE = "DP;nnn;;t2*0.5+3*0.5/f2/1;1=901\nDP;nnnn;;t1/2/3;3=902"})
+    local parse = world:private("ParseSpellValues")
+    equal(parse("7 Sek. lang 10 bis 20 Schaden", 901).dotAvg, 45, "a range every 2 seconds for 7")
+    equal(parse("10 Schaden alle 3 Sek. für 10 Sek., 5 Meter", 902).dotAvg, 30, "whole ticks only")
+    equal(parse("10 Schaden alle 0 Sek. für 10 Sek., 5 Meter", 902), nil, "no interval, no reading")
+end)
+
+test("a duration the client prints in minutes is not taken for seconds", function()
+    local long = {
+        deDE = {"Heilt das Ziel 2 Min. lang um 45 Schadenspunkt(e).", "Heilt das Ziel 2 Stunden lang um 45 Schadenspunkt(e).",
+            "Heilt das Ziel 1 Tag lang um 45 Schadenspunkt(e)."},
+        esES = {"Cura el objetivo en 45 p. de daño durante 2 min.", "Cura el objetivo en 45 p. de daño durante 1 hora."},
+        frFR = {"Rend 45 points de vie à la cible en 2 min.", "Rend 45 points de vie à la cible en 2 heures."},
+        ruRU = {"Излечение цели на 45 ед. в течение 2 мин.", "Излечение цели на 45 ед. в течение 2 ч."},
+        koKR = {"2분에 걸쳐 대상의 생명력을 총 45만큼 회복시킵니다."},
+        zhCN = {"治疗目标，在2分钟内恢复总计45点生命值。"},
+    }
+    for locale, descriptions in pairs(long) do
+        local parse = localWorld(locale):private("ParseSpellValues")
+        for _, description in ipairs(descriptions) do
+            equal(parse(description, 139), nil, "Renew with a long duration in " .. locale .. ": " .. description)
+        end
+    end
+    -- A long time in a number the shape does not use as a duration changes nothing.
+    local world = localWorld("deDE", {deDE = "HA;nn;1;;=17"})
+    equal(world:private("ParseSpellValues")("Absorbiert 48 Schaden. Hält 10 Min. lang an.", 17).directAvg, 48,
+        "a shield that lasts minutes")
+    -- "min" is a unit; a word that merely starts like one is not.
+    local french = localWorld("frFR", {frFR = "HP;nn;;1;2=139"})
+    equal(french:private("ParseSpellValues")("Rend 45 points en 15 minimes.", 139).duration, 15, "not a unit")
+    equal(french:private("ParseSpellValues")("Rend 45 points en 15 min", 139), nil, "a unit at the end of the text")
+    local russian = localWorld("ruRU", {ruRU = "HP;nn;;1;2=139"})
+    equal(russian:private("ParseSpellValues")("На 45 ед. за 15 чудесных сек.", 139).duration, 15, "a word that starts like the hour")
+    equal(russian:private("ParseSpellValues")("На 45 ед. за 15 ч", 139), nil, "the hour itself")
+    -- A unit that ends in a full stop is complete wherever the next word starts.
+    local german = localWorld("deDE"):private("ParseSpellValues")
+    equal(german("Heilt das Ziel 2 |4Stunde:Stunden; lang um 45 Schadenspunkt(e).", 139), nil, "hours before the client draws them")
+    equal(localWorld("zhTW", {zhTW = "HP;nn;;1;2=139"}):private("ParseSpellValues")(
+        "\229\155\158\229\190\16945\233\187\158\239\188\140\230\140\129\231\186\1402|4\229\176\143\230\153\130:\229\176\143\230\153\130;\227\128\130", 139),
+        nil, "hours on a client that writes them without a space")
+    equal(german("Heilt das Ziel 2 Min.lang um 45 Schadenspunkt(e).", 139), nil, "no space after the unit")
+    equal(german("Heilt das Ziel 2\194\160Min. lang um 45 Schadenspunkt(e).", 139), nil, "a no-break space before the unit")
+    -- Every time a tick-by-tick shape uses is checked: the duration and the interval.
+    local ticking = localWorld("deDE", {deDE = "DP;nnnn;;t1/2/3;=903\nDP;nnnn;;t1/2/3;3=902"}):private("ParseSpellValues")
+    equal(ticking("10 Schaden alle 3 Sek. für 10 Sek., 5 Meter", 903).dotAvg, 30, "seconds throughout")
+    equal(ticking("10 Schaden alle 3 Sek. für 10 Min., 5 Meter", 903), nil, "ticks over minutes")
+    equal(ticking("10 Schaden alle 3 Min. für 10 Sek., 5 Meter", 902), nil, "an interval in minutes")
+    -- Without the client's formats nothing is known about units, and nothing is refused.
+    local bare = localWorld("deDE", nil, function(w)
+        w.env.SPELL_DURATION_MIN, w.env.SPELL_DURATION_HOURS, w.env.SPELL_DURATION_DAYS = nil, nil, nil
+    end)
+    equal(bare:private("ParseSpellValues")("Heilt das Ziel 2 Min. lang um 45 Schadenspunkt(e).", 139).duration, 2,
+        "no formats to go by")
+end)
+
+test("a description that does not fit its shape is left alone", function()
+    local world = localWorld("deDE")
+    local parse = world:private("ParseSpellValues")
+    equal(parse("Heilt ein befreundetes Ziel um 67 bis 76 Punkt(e) und 5 weitere.", 19939), nil, "one number too many")
+    equal(parse("Heilt ein befreundetes Ziel um 67 Punkt(e).", 19939), nil, "one number too few")
+    equal(parse("Heilt ein befreundetes Ziel um 67% bis 76 Punkt(e).", 19939), nil, "a percentage where an amount was")
+    equal(parse("Heilt ein befreundetes Ziel um 67 bis 76 Punkt(e).", 999999), nil, "a spell without a shape")
+    equal(parse("", 19939), nil, "no text")
+    equal(parse(nil, 19939), nil, "no description")
+    equal(parse(FLASH_OF_LIGHT.deDE, nil), nil, "no spell")
+    local hidden = {}
+    world.state.secret[hidden] = true
+    equal(parse(FLASH_OF_LIGHT.deDE, hidden), nil, "hidden spell")
+    -- Text the client hides is still a string, and must not be looked at.
+    local hiddenText = "Heilt ein befreundetes Ziel um 1 bis 3 Punkt(e)."
+    equal(parse(hiddenText, 19939).directAvg, 2, "readable text")
+    world.state.secret[hiddenText] = true
+    equal(parse(hiddenText, 19939), nil, "hidden text")
+    -- English wording means nothing here: only shapes are used.
+    equal(parse("Heals a friendly target for 67.", 424242), nil, "English text without a shape")
+end)
+
+test("a spell whose description changes with a talent has a shape for each wording", function()
+    local world = localWorld("deDE", {deDE = "DP;nn;;2;1|DPa;nnn;;2;1=339\nHD;n;1;;|HD;n%;1;;=901,902"})
+    local parse = world:private("ParseSpellValues")
+    local plain = assert(parse("Verursacht im Verlauf von 12 Sek. insgesamt 20 Naturschaden. Nur ein Ziel.", 339))
+    equal(plain.dotAvg, 20, "without the talent")
+    equal(plain.isAoE, false, "one target")
+    local talented = assert(parse("Verursacht im Verlauf von 12 Sek. insgesamt 20 Naturschaden. Bis zu 3 Ziele.", 339))
+    equal(talented.dotAvg, 20, "with the talent")
+    equal(talented.duration, 12, "with the talent: duration")
+    equal(talented.isAoE, true, "several targets")
+    equal(parse("Verursacht 20 Naturschaden.", 339), nil, "a third wording")
+    equal(parse("Heilt um 300 und 10% mehr.", 902).directAvg, 300, "the second shape of a line with two spells")
+    equal(parse("Heilt um 300.", 901).directAvg, 300, "the first shape of a line with two spells")
+end)
+
+test("in other languages only the tooltip's description line is read", function()
+    local function world()
+        local w = localWorld("deDE", {deDE = "HD;n;1;;=77"})
+        w:addSpell(77, "Heilung", 1, nil, 50)
+        w:learn(77)
+        return w
+    end
+    local function lines(descriptionType, wrap)
+        return {
+            {type = 13, leftText = "Heilung", rightText = "Rang 1"},
+            {type = 0, leftText = "50 Mana", rightText = "40 m Reichweite"},
+            {type = 0, leftText = "Spontanzauber"},
+            {type = descriptionType, leftText = "Heilt um 300.", wrapText = wrap},
+        }
+    end
+    local marked = world()
+    local text = tooltipText(marked:tooltip(77, nil, lines(34, true)))
+    assert(text:find("6.00", 1, true), "300 healing for 50 mana, not 50 for 50: " .. text)
+    equal(#world():tooltip(77, nil, lines(0, true)).lines, 0, "a line the client does not mark as the description")
+    -- A client without that mark: the description is the line that wraps.
+    local unmarked = world()
+    unmarked.env.Enum.TooltipDataLineType.SpellDescription = nil
+    assert(tooltipText(unmarked:tooltip(77, nil, lines(0, true))):find("6.00", 1, true), "the wrapping line")
+    equal(#unmarked:tooltip(77, nil, lines(0, nil)).lines, 0, "no line wraps")
+    -- English text is recognised by its wording and needs no mark.
+    local english = newWorld()
+    english:addSpell(77, "Heal", 1, nil, 50)
+    english:learn(77)
+    assert(tooltipText(english:tooltip(77, nil, {{leftText = "50 Mana"}, {leftText = "Heals the target for 300."}}))
+        :find("6.00", 1, true), "English tooltip line")
+end)
+
+test("a German client gets tooltip lines, badges, the summary and the rank list", function()
+    local world = localWorld("deDE", nil, function(w) w.kit = strictWidgets(w) end)
+    world:addSpell(19750, "Lichtblitz", 1, "Heilt ein befreundetes Ziel um 48 bis 54 Punkt(e).", 35)
+    world:addSpell(19939, "Lichtblitz", 2, FLASH_OF_LIGHT.deDE, 50)
+    world.state.spells[19750].rank, world.state.spells[19939].rank = "Rang 1", "Rang 2"
+    world:learn(19750)
+    world:learn(19939)
+    world.state.actions[1] = 19750
+    local button = world:button("ActionButton1", 1)
+    world:event("PLAYER_LOGIN")
+    world:scan()
+    local best, efficiency, _, _, count = world:private("GetSpellRankLeaders")("Lichtblitz")
+    equal(best, "Rang 1", "best rank")
+    near(efficiency, 51 / 35, "its healing per mana")
+    equal(count, 2, "both ranks measured")
+    equal(button.foreverRankBadge and button.foreverRankBadge.text, "|cff00ff00R1|r", "badge")
+    local text = tooltipText(world:tooltip(19939))
+    assert(text:find("Best Rank Known", 1, true) and text:find("Rang 1", 1, true), "tooltip names the better rank: " .. text)
+    world:slash("")
+    equal(world:printed("Lichtblitz"), 1, "summary line")
+    equal(world:printed("game language"), 0, "no language notice")
+    world:slash("window")
+    local found = false
+    for _, line in ipairs(windowLines(world)) do
+        if line:find("Lichtblitz", 1, true) then found = true end
+    end
+    equal(found, true, "the rank window lists the spell")
+    equal(world.env.ForeverRankWindow.footer.text:find("game language", 1, true), nil, "no language footer")
+end)
+
+test("the shapes are only loaded for the client's own language", function()
+    local german = localWorld("deDE")
+    equal(german.addon.shapes, nil, "the packed tables are released after loading")
+    local shapes = german:private("localeShapes")
+    assert(shapes[19939] and shapes[139], "German shapes are unpacked")
+    -- An English client never unpacks anything and reads by wording.
+    local packed = shippedShapes()
+    packed.enUS = "HD;n;1;;=1"
+    local english = newWorld(nil, function(w)
+        w.env.GetLocale = function() return "enUS" end
+        w.addon = {shapes = packed}
+    end)
+    equal(english.addon.shapes, nil, "released on English clients too")
+    equal(english:private("ParseSpellValues")("Heals the target for 100 to 200.", 1).directAvg, 150, "English wording")
+    equal(english:private("ParseSpellValues")(FLASH_OF_LIGHT.deDE, 19939), nil, "German text on an English client")
+    -- A language the file does not cover gets the notice and nothing else.
+    local italian = localWorld("itIT")
+    italian:event("PLAYER_LOGIN")
+    equal(italian:printed("does not know your game language (itIT) yet"), 1, "notice")
+    equal(italian:private("ParseSpellValues")("Cura il bersaglio di 100.", 1), nil, "nothing is read")
+    -- A client that hands the addon no table at all still loads.
+    local bare = newWorld(nil, function(w)
+        w.env.GetLocale = function() return "deDE" end
+        w.addon = false
+    end)
+    bare:event("PLAYER_LOGIN")
+    equal(bare:printed("does not know your game language (deDE) yet"), 1, "notice without shapes")
+    -- A known language with nothing to show says so without blaming the language.
+    local empty = localWorld("deDE", nil, function(w) w.kit = strictWidgets(w) end)
+    empty:slash("")
+    equal(empty:printed("No supported multi-rank"), 1, "empty summary")
+    equal(empty:printed("game language"), 0, "no notice under an empty summary")
+    empty:slash("window")
+    equal(empty.env.ForeverRankWindow.footer.text, "No supported healing or damage spells found yet.", "empty window")
+end)
+
+test("a damaged shapes file reads nothing instead of raising errors", function()
+    local good = "HD;n;1;;"
+    local bad = {"HD;n;2;;", "HD;n;0;;", "HD;n;;2;", "HD;n;;t1/2/1;1", "HD;n;;t1/f1/2;", "HD;n;1;;2", "HP;nn;;t1/2;",
+        "HD;n;x;;", "XD;n;1;;", "HZ;n;1;;", "HD;x;1;;", "HD;n;1;", "HD;n;1;;;", "", "HP;nn;;1-2;"}
+    local lines = {good .. "=1"}
+    for index, code in ipairs(bad) do lines[#lines + 1] = code .. "=" .. (100 + index) end
+    lines[#lines + 1] = good .. "|HD;n;5;;=200"
+    lines[#lines + 1] = "nonsense"
+    lines[#lines + 1] = "HD;n;1;;=abc"
+    local world = localWorld("deDE", {deDE = table.concat(lines, "\n")})
+    local parse = world:private("ParseSpellValues")
+    equal(parse("Heilt um 300.", 1).directAvg, 300, "the sound line still works")
+    for index, code in ipairs(bad) do
+        equal(parse("Heilt um 300.", 100 + index), nil, "damaged shape: " .. code)
+        equal(parse("Heilt um 300 und 400.", 100 + index), nil, "damaged shape with two numbers: " .. code)
+    end
+    equal(parse("Heilt um 300.", 200).directAvg, 300, "the sound half of a line with a damaged alternative")
+    -- Something other than text where the shapes should be.
+    for _, shapes in ipairs({{deDE = 5}, {deDE = {}}, "text", 7}) do
+        local odd = newWorld(nil, function(w)
+            w.env.GetLocale = function() return "deDE" end
+            w.addon = {shapes = shapes}
+        end)
+        odd:event("PLAYER_LOGIN")
+        equal(odd:printed("does not know your game language (deDE) yet"), 1, "unusable shapes count as none")
+    end
+end)
+
+test("the shipped shapes file is well formed", function()
+    local shapes = shippedShapes()
+    local locales = {"deDE", "esES", "esMX", "frFR", "ptBR", "ruRU", "koKR", "zhCN", "zhTW"}
+    local count = 0
+    for _ in pairs(shapes) do count = count + 1 end
+    equal(count, #locales, "languages in the file")
+    for _, locale in ipairs(locales) do
+        local packed = assert(shapes[locale], "no shapes for " .. locale)
+        -- What the addon makes of the file on a client in that language.
+        local unpacked = localWorld(locale):private("localeShapes")
+        local seen, spells = {}, 0
+        for line in packed:gmatch("[^\n]+") do
+            local codes, ids = line:match("^([^=]+)=([%d,]+)$")
+            assert(codes, locale .. ": malformed line: " .. line)
+            local alternatives = 0
+            for _ in codes:gmatch("[^|]+") do alternatives = alternatives + 1 end
+            for id in ids:gmatch("%d+") do
+                assert(not seen[id], locale .. ": spell listed twice: " .. id)
+                seen[id], spells = true, spells + 1
+                local list = assert(unpacked[tonumber(id)], locale .. ": spell " .. id .. " was not unpacked")
+                equal(#list, alternatives, locale .. ": shapes of spell " .. id)
+                for _, shape in ipairs(list) do
+                    local function within(slot)
+                        assert(not slot or (slot >= 1 and slot <= #shape.marks), locale .. ": slot out of range in " .. codes)
+                    end
+                    for _, terms in ipairs({shape.direct, shape.total or {}, shape.tick or {}}) do
+                        for _, term in ipairs(terms) do within(term[1]) end
+                    end
+                    within(shape.duration)
+                    within(shape.tickDuration)
+                    within(shape.intervalSlot)
+                    assert(#shape.direct + #(shape.total or {}) + #(shape.tick or {}) > 0, locale .. ": no amount in " .. codes)
+                end
+            end
+        end
+        assert(spells > 700, locale .. ": only " .. spells .. " spells")
+    end
+end)
+
+test("/frank debug shows how a description's numbers were read", function()
+    local world = localWorld("deDE", nil, function(w) w.tip = w:gameTooltip() end)
+    world:addSpell(19939, "Lichtblitz", 2, FLASH_OF_LIGHT.deDE, 50)
+    world:learn(19939)
+    world:scan()
+    world.tip.data = {type = 1, id = 19939, lines = {{type = 13, leftText = "Lichtblitz", rightText = "Rang 2"},
+        {type = 34, leftText = FLASH_OF_LIGHT.deDE, wrapText = true}}}
+    world.tip.shown = true
+    world:slash("debug")
+    equal(world:printed("Description understood: true."), 1, "understood")
+    equal(world:printed("Number marks in its description: \"nn\". Known for this spell: \"nn\"."), 1, "marks")
+    world.state.spells[19939].desc = "Heilt ein befreundetes Ziel um 67 bis 76 Punkt(e) und 5% mehr."
+    world:slash("debug")
+    equal(world:printed("Number marks in its description: \"nn%\". Known for this spell: \"nn\"."), 1, "marks that do not fit")
+    equal(world:printed("Debug stopped"), 0, "no errors")
+    -- English clients read by wording and have no marks to show.
+    local english = newWorld(nil, function(w) w.tip = w:gameTooltip() end)
+    twoRanks(english)
+    english:scan()
+    english.tip.data = {type = 1, id = 2, lines = {{type = 34, leftText = "Heals the target for 150."}}}
+    english.tip.shown = true
+    english:slash("debug")
+    equal(english:printed("Number marks"), 0, "no marks on English clients")
+end)
+
+-- tools/make_shapes.py builds its worlds with this harness and runs no tests.
+if FOREVERRANK_HARNESS_ONLY then return {newWorld = newWorld, strictWorld = strictWorld} end
 
 local failures = 0
 for _, entry in ipairs(tests) do

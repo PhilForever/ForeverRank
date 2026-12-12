@@ -1,4 +1,4 @@
-local addonName = ...
+local addonName, ns = ...
 
 -- Only spellbook scans populate these learned-rank caches. Tooltip evaluation is pure.
 local rankCache, spellIDMap = {}, {}
@@ -64,12 +64,226 @@ end
 
 local function IsEnglishClient()
     local locale = GetLocale and GetLocale()
-    return not locale or locale == "enUS" or locale == "enGB"
+    return type(locale) ~= "string" or locale:sub(1, 2) == "en"
+end
+
+-- Other client languages --------------------------------------------------------
+--
+-- English descriptions are read by their wording (ParseSpellValues). In other
+-- languages the words differ and so does the order of the numbers, so
+-- ForeverRank_Shapes.lua lists, for every spell and language, which number in the
+-- description is which. That file is generated from the game's own text (see
+-- tools/README.md). The words of a description are never looked at here.
+
+local NO_BREAK_SPACE, NARROW_NO_BREAK_SPACE, FULLWIDTH_PERCENT = "\194\160", "\226\128\175", "\239\188\133"
+local SHAPE_KINDS = {D = "DAMAGE", H = "HEAL"}
+local SHAPE_MODES = {D = "DIRECT", P = "PERIODIC", Y = "HYBRID", A = "ABSORB"}
+
+-- How many bytes of spacing start here. The client's languages put a plain or a
+-- no-break space between a number and its "%" or unit, or nothing at all.
+local function SpaceWidth(text, position)
+    if text:sub(position, position) == " " then return 1 end
+    if text:sub(position, position + 1) == NO_BREAK_SPACE then return 2 end
+    if text:sub(position, position + 2) == NARROW_NO_BREAK_SPACE then return 3 end
+    return 0
+end
+
+-- Every number in a description in reading order, plus one mark per number: "%"
+-- for a percentage and "n" for anything else. A "." or "," in front of exactly
+-- three digits groups thousands; in front of one or two digits it is the decimal
+-- mark. Also returns the cleaned text and where in it each number ends.
+local function ReadNumbers(text)
+    local clean = text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|cn[^:|]*:", ""):gsub("|r", "")
+        :gsub("|T.-|t", ""):gsub("|A.-|a", ""):gsub("|H.-|h", ""):gsub("|h", "")
+        -- Grammar marks stay in the text until the client draws it: "2 |4hour:hrs;",
+        -- Korean "|1particle;particle;", French "|2", Russian "|3-6(word)".
+        :gsub("|4([^:;]*)[^;]*;", "%1"):gsub("|1([^;]*);[^;]*;", "%1"):gsub("|3%-%d+%((.-)%)", "%1"):gsub("|2", "")
+    local values, marks, ends = {}, {}, {}
+    local position = 1
+    while true do
+        local start, finish = clean:find("%d+", position)
+        if not start then break end
+        local digits = clean:sub(start, finish)
+        while #digits <= 3 or digits ~= clean:sub(start, finish) do
+            local width
+            local separator = clean:sub(finish + 1, finish + 1)
+            if separator == "." or separator == "," then
+                width = 1
+            elseif clean:sub(finish + 1, finish + 2) == NO_BREAK_SPACE then
+                width = 2
+            elseif clean:sub(finish + 1, finish + 3) == NARROW_NO_BREAK_SPACE then
+                width = 3
+            end
+            local group = width and clean:match("^%d%d%d", finish + width + 1)
+            if not group or clean:find("^%d", finish + width + 4) then break end
+            digits, finish = digits .. group, finish + width + 3
+        end
+        local fraction = clean:match("^[%.,](%d%d?)", finish + 1)
+        if fraction and not clean:find("^%d", finish + 2 + #fraction) then
+            digits, finish = digits .. "." .. fraction, finish + 1 + #fraction
+        end
+        local index = #values + 1
+        values[index], ends[index] = tonumber(digits), finish
+        local after = finish + 1 + SpaceWidth(clean, finish + 1)
+        marks[index] = (clean:sub(after, after) == "%" or clean:sub(after, after + 2) == FULLWIDTH_PERCENT)
+            and "%" or "n"
+        position = finish + 1
+    end
+    return values, table.concat(marks), clean, ends
+end
+
+-- Whether the character starting at this byte is a letter of a script that puts
+-- spaces between words: Latin, Greek or Cyrillic, as opposed to Korean or Chinese.
+local function IsSpacedLetter(text, position)
+    local byte = text:byte(position)
+    if not byte then return false end
+    if byte < 128 then return text:find("^%a", position) ~= nil end
+    return byte >= 195 and byte <= 211
+end
+
+-- What the client prints after a duration of a minute or longer, taken from its
+-- own duration formats ("%.1f min", "%.1f |4hour:hrs;"). A spell's shape is made
+-- for a duration in seconds, so it must not be used on one of these.
+local longUnits = {}
+for _, name in ipairs({"SPELL_DURATION_MIN", "SPELL_DURATION_HOURS", "SPELL_DURATION_DAYS"}) do
+    local format = _G[name]
+    local tail = type(format) == "string" and format:match("%%[%d%.%$]*%a(.*)$")
+    local forms = tail and tail:match("|4([^;]*);")
+    for form in (forms or tail or ""):gmatch(forms and "[^:]+" or ".+") do
+        local unit = forms and tail:gsub("|4[^;]*;", function() return form end, 1) or form
+        local skip = 1
+        while SpaceWidth(unit, skip) > 0 do skip = skip + SpaceWidth(unit, skip) end
+        unit = unit:sub(skip):gsub("%s+$", "")
+        if unit ~= "" then
+            -- A unit that ends in a letter ("min") has to end where its word ends.
+            local last = unit:byte(#unit)
+            longUnits[#longUnits + 1] = {text = unit,
+                isWord = IsSpacedLetter(unit, last < 128 and #unit or #unit - 1)}
+        end
+    end
+end
+
+local function IsLongDuration(text, position)
+    while SpaceWidth(text, position) > 0 do position = position + SpaceWidth(text, position) end
+    for _, unit in ipairs(longUnits) do
+        if text:sub(position, position + #unit.text - 1) == unit.text
+                and not (unit.isWord and IsSpacedLetter(text, position + #unit.text)) then
+            return true
+        end
+    end
+    return false
+end
+
+-- "1*0.5+2*0.5" -> {{1, 0.5}, {2, 0.5}}: numbered slots of a description and their weights.
+local function DecodeTerms(code)
+    local terms = {}
+    for slot, weight in code:gmatch("(%d+)%*?([%d%.]*)") do
+        terms[#terms + 1] = {tonumber(slot), tonumber(weight) or 1}
+    end
+    return terms
+end
+
+-- One entry of ForeverRank_Shapes.lua: what a spell is, the marks its description's
+-- numbers must have, and which numbers make up its direct amount, its periodic
+-- amount and its duration.
+local function DecodeShape(code)
+    local flags, marks, direct, periodic, duration = code:match("^(%a+);([n%%]*);([%d%*%.%+]*);([^;]*);(%d*)$")
+    local kind, mode = flags and SHAPE_KINDS[flags:sub(1, 1)], flags and SHAPE_MODES[flags:sub(2, 2)]
+    if not kind or not mode then return nil end
+    local shape = {kind = kind, mode = mode, marks = marks,
+        isAoE = flags:find("a", 3, true) ~= nil, isChanneled = flags:find("c", 3, true) ~= nil,
+        direct = DecodeTerms(direct), duration = tonumber(duration)}
+    -- A periodic amount is either a total, or one tick repeated every interval for a duration.
+    -- "t1/2/3": number 1 every (number 2) seconds for (number 3) seconds. "t1/f1/3": every second.
+    local tick, interval, tickDuration = periodic:match("^t([^/]+)/(f?[%d%.]+)/(%d+)$")
+    if tick then
+        shape.tick, shape.tickDuration = DecodeTerms(tick), tonumber(tickDuration)
+        if interval:sub(1, 1) == "f" then
+            shape.interval = tonumber(interval:sub(2))
+        else
+            shape.intervalSlot = tonumber(interval)
+        end
+    elseif periodic:find("^[%d%*%.%+]*$") then
+        shape.total = DecodeTerms(periodic)
+    else
+        return nil
+    end
+    -- Every number a shape points at has to exist in a description with these marks.
+    local function exists(slot)
+        return not slot or (slot >= 1 and slot <= #marks)
+    end
+    for _, terms in ipairs({shape.direct, shape.total or {}, shape.tick or {}}) do
+        for _, term in ipairs(terms) do
+            if not exists(term[1]) then return nil end
+        end
+    end
+    if not (exists(shape.duration) and exists(shape.tickDuration) and exists(shape.intervalSlot)) then return nil end
+    return shape
+end
+
+-- [spellID] = the shapes of that spell in the client's language: one, or one per
+-- way the description can read. Nil on English clients and in languages the
+-- shapes file does not cover.
+local localeShapes
+do
+    local packed = type(ns) == "table" and type(ns.shapes) == "table" and ns.shapes[GetLocale and GetLocale()]
+    if type(packed) == "string" and not IsEnglishClient() then
+        localeShapes = {}
+        for codes, ids in packed:gmatch("([^\n=]+)=([%d,]+)") do
+            local shapes = {}
+            for code in codes:gmatch("[^|]+") do
+                shapes[#shapes + 1] = DecodeShape(code)
+            end
+            if #shapes > 0 then
+                for id in ids:gmatch("%d+") do localeShapes[tonumber(id)] = shapes end
+            end
+        end
+    end
+    -- The other languages' tables are not needed after loading.
+    if type(ns) == "table" then ns.shapes = nil end
+end
+
+local function IsSupportedClient()
+    return IsEnglishClient() or localeShapes ~= nil
 end
 
 local function GetLanguageNotice()
-    return string.format("Spell numbers are read from English game text. Your game language (%s) "
-        .. "is not supported yet, so ForeverRank tooltips and badges stay empty.", tostring(GetLocale()))
+    return string.format("ForeverRank does not know your game language (%s) yet, "
+        .. "so its tooltips, badges and rank window stay empty.", tostring(GetLocale()))
+end
+
+-- Reads a description through its spell's shape. The marks must fit exactly, so a
+-- description the game has changed since the shapes were made is left alone.
+local function ParseByShape(text, spellID)
+    local shapes = IsReadable(spellID) and localeShapes[spellID]
+    if not shapes or not IsReadable(text) or type(text) ~= "string" then return nil end
+    local values, marks, clean, ends = ReadNumbers(text)
+    local function sum(terms)
+        local total = 0
+        for _, term in ipairs(terms) do total = total + values[term[1]] * term[2] end
+        return total
+    end
+    local function inSeconds(slot)
+        return not slot or not IsLongDuration(clean, ends[slot] + 1)
+    end
+    for _, shape in ipairs(shapes) do
+        if shape.marks == marks then
+            if not (inSeconds(shape.duration) and inSeconds(shape.tickDuration) and inSeconds(shape.intervalSlot)) then
+                return nil
+            end
+            local periodic
+            if shape.tick then
+                local interval = shape.intervalSlot and values[shape.intervalSlot] or shape.interval
+                if not interval or interval <= 0 then return nil end
+                periodic = sum(shape.tick) * math.floor(values[shape.tickDuration] / interval + 0.00001)
+            else
+                periodic = sum(shape.total)
+            end
+            return {kind = shape.kind, mode = shape.mode, directAvg = sum(shape.direct), dotAvg = periodic,
+                duration = shape.duration and values[shape.duration] or 0, isChanneled = shape.isChanneled,
+                isAoE = shape.isAoE, aoeTargets = 1}
+        end
+    end
 end
 
 local function GetCritChance()
@@ -195,7 +409,8 @@ local function ParsePeriodic(text)
     end
 end
 
-local function ParseSpellValues(text)
+local function ParseSpellValues(text, spellID)
+    if localeShapes then return ParseByShape(text, spellID) end
     if not IsReadable(text) or type(text) ~= "string" or text == "" then return nil end
     local clean = text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
     repeat
@@ -322,7 +537,7 @@ local function EvaluateSpell(spellID, descText, critChance, tooltipLines)
     if not manaCost then return nil end
     local spellName, castTime, rankText, rankNum = GetSpellMeta(spellID)
     if not spellName or MatchesFamily(spellID, spellName, NO_OUTPUT_FAMILIES) then return nil end
-    local parsed = ParseSpellValues(descText)
+    local parsed = ParseSpellValues(descText, spellID)
     if not parsed then return nil end
     if parsed.duration > 0 and not parsed.isChanneled then
         parsed.isChanneled = IsChanneledSpell(spellID, spellName, tooltipLines)
@@ -568,9 +783,21 @@ end
 
 -- Spellbook scans -------------------------------------------------------------
 
-local function GetDescriptionFromLines(lines)
+-- English text says by its wording which tooltip line is the description. In other
+-- languages only the numbers are looked at, and a line such as "50 Mana" has
+-- numbers too, so there the client has to mark the line as the description.
+local function IsDescriptionLine(line)
+    if not localeShapes then return true end
+    local marked = Enum and Enum.TooltipDataLineType and Enum.TooltipDataLineType.SpellDescription
+    if marked then return IsReadable(line.type) and line.type == marked end
+    return IsReadable(line.wrapText) and line.wrapText == true
+end
+
+local function GetDescriptionFromLines(lines, spellID)
     for _, line in ipairs(lines or {}) do
-        if type(line) == "table" and ParseSpellValues(line.leftText) then return line.leftText end
+        if type(line) == "table" and IsDescriptionLine(line) and ParseSpellValues(line.leftText, spellID) then
+            return line.leftText
+        end
     end
 end
 
@@ -581,7 +808,7 @@ local function GetHeadlessSpellDescription(spellID)
     end
     if C_TooltipInfo and C_TooltipInfo.GetSpellByID then
         local data = C_TooltipInfo.GetSpellByID(spellID)
-        if data then return GetDescriptionFromLines(data.lines) end
+        if data then return GetDescriptionFromLines(data.lines, spellID) end
     end
 end
 
@@ -714,7 +941,7 @@ end
 -- descriptionLines may come from a macro tooltip. castLines must be the spell's
 -- own tooltip lines (or nil), because they decide whether the spell is channelled.
 local function GetTooltipResult(spellID, descriptionLines, castLines)
-    local description = GetHeadlessSpellDescription(spellID) or GetDescriptionFromLines(descriptionLines)
+    local description = GetHeadlessSpellDescription(spellID) or GetDescriptionFromLines(descriptionLines, spellID)
     local live = EvaluateSpell(spellID, description, snapshotCrit, castLines)
     if not insideInstance then return live end
     local stored = spellResults[spellID]
@@ -866,7 +1093,7 @@ local function PrintSummary()
     end
     if count == 0 then
         print("  No supported multi-rank healing or damage spells detected yet.")
-        if not IsEnglishClient() then print("  " .. GetLanguageNotice()) end
+        if not IsSupportedClient() then print("  " .. GetLanguageNotice()) end
     end
 end
 
@@ -954,13 +1181,21 @@ local function DescribeTooltip()
         return
     end
     local name, _, rank = GetSpellMeta(spellID)
-    local description = GetHeadlessSpellDescription(spellID) or GetDescriptionFromLines(lines)
+    local description = GetHeadlessSpellDescription(spellID) or GetDescriptionFromLines(lines, spellID)
     local stored = spellResults[spellID]
     print(string.format("  Spell %d: %s %s. Mana cost: %s. Description understood: %s. Measured now: %s. Stored: %s.",
         spellID, Shown(name), Shown(rank), Shown(GetManaCost(spellID)),
-        tostring(ParseSpellValues(description) ~= nil),
+        tostring(ParseSpellValues(description, spellID) ~= nil),
         tostring(EvaluateSpell(spellID, description, snapshotCrit) ~= nil),
         stored and (stored.measuredInside and "inside this instance" or "yes") or "no"))
+    if localeShapes then
+        -- In other languages a description is read by the marks of its numbers.
+        local expected = {}
+        for _, shape in ipairs(localeShapes[spellID] or {}) do expected[#expected + 1] = shape.marks end
+        local _, marks = ReadNumbers(IsReadable(description) and type(description) == "string" and description or "")
+        print(string.format("  Number marks in its description: \"%s\". Known for this spell: %s.",
+            marks, #expected > 0 and ("\"" .. table.concat(expected, "\", \"") .. "\"") or "none"))
+    end
 end
 
 local function PrintDebug()
@@ -1100,7 +1335,7 @@ do
 
     local function GetFooterText(lineCount)
         if lineCount == 0 then
-            if not IsEnglishClient() then return GetLanguageNotice() end
+            if not IsSupportedClient() then return GetLanguageNotice() end
             if InCombatLockdown() then return "Spells are measured out of combat. This list fills in after the fight." end
             return "No supported healing or damage spells found yet."
         end
@@ -1505,7 +1740,7 @@ end
 
 local function ShowLanguageNotice()
     InitDB()
-    if IsEnglishClient() or ForeverRankDB.languageNotice == GetLocale() then return end
+    if IsSupportedClient() or ForeverRankDB.languageNotice == GetLocale() then return end
     ForeverRankDB.languageNotice = GetLocale()
     print(PREFIX .. GetLanguageNotice())
 end

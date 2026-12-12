@@ -10,4 +10,5 @@
 ## SavedVariablesPerCharacter: ForeverRankDB
 ## X-Curse-Project-ID: 1745516
 
+ForeverRank_Shapes.lua
 ForeverRank.lua
