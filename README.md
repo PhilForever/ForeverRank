@@ -23,6 +23,16 @@ Badges work on Blizzard's bars and on bar addons:
 
 Run `/frank buttons` to rescan and see how many buttons ForeverRank tracks.
 
+## Rank window
+
+Left-click the minimap button or the AddOn Compartment entry, or type `/frank window`, to open a window with every spell ForeverRank has measured: heals first, then damage spells, each with its most mana-efficient rank.
+
+Click a spell to show all of its ranks, and click it again to hide them. For each rank the window lists the mana cost, the estimated output (the heal or damage of one cast), the output per mana, and the output per cast second. A bar shows how each rank's mana efficiency compares with the spell's best rank. The colors match the badges: green for the most mana-efficient rank, gold for the highest rank you know.
+
+The spells you opened stay open, and the window stays where you dragged it. Both are saved with your character. Escape closes the window.
+
+The window can be opened in combat. It then shows your last measurement and updates after the fight. Inside an instance it shows the values from outside, like the tooltips and badges do.
+
 ## Macros
 
 A macro on your action bars counts as the spell it casts. Its button gets that spell's rank badge, and its tooltip gets the same lines as the spell itself. ForeverRank uses the spell the macro shows with `#showtooltip`, or otherwise the spell the macro would cast right now. A macro with conditions such as `[@mouseover]` or `[mod:shift]` follows whichever spell is current.
@@ -65,11 +75,12 @@ Open **Options → AddOns → ForeverRank**, type `/frank options`, or use the F
 - **Include estimated critical strikes**
 - **Show minimap button** (drag it around the minimap edge)
 
-On the minimap button and the AddOn Compartment entry, left-click opens the options and right-click prints the best-rank summary.
+On the minimap button and the AddOn Compartment entry, left-click opens the [rank window](#rank-window) and right-click opens the options.
 
 ## Slash commands
 
 - `/frank` or `/foreverrank` — Refresh and print the most mana-efficient rank for each supported spell with multiple learned ranks. Run out of combat for a current summary.
+- `/frank window` — Open or close the rank window. `/frank ranks` is an alias.
 - `/frank options` — Open the options.
 - `/frank badges` — Toggle action bar rank badges. `/frank bars` is an alias.
 - `/frank crit` — Toggle estimated crit scaling.
@@ -92,4 +103,4 @@ Alternatively, install the optional Python dependency with `python -m pip instal
 python tests/run.py
 ```
 
-The suite checks parser totals, rank membership, refresh behavior, the measurements kept for instances, badge discovery on Blizzard and bar-addon buttons, macro and channel handling, and the options with controlled client mocks. It does not replace in-game validation of tooltip values, combat restrictions, or every spell's mechanics.
+The suite checks parser totals, rank membership, refresh behavior, the measurements kept for instances, badge discovery on Blizzard and bar-addon buttons, macro and channel handling, the rank window, and the options with controlled client mocks. The window's widgets are strict mocks: they only have the methods listed in `tests/widgets.lua`, which is generated from the game client's own API documentation, so a call the client does not have fails a test. It does not replace in-game validation of tooltip values, combat restrictions, or every spell's mechanics.

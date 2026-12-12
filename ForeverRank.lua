@@ -12,6 +12,8 @@ local snapshotCrit = 0
 local insideInstance = false
 -- True between leaving one map and arriving on the next, when nothing is measured.
 local zoning = false
+-- Redraws the rank window after a scan. Set in the Rank window section.
+local RefreshRankWindow
 
 local PREFIX = "|cff00ccff[ForeverRank]|r "
 local SNAPSHOT_FORMAT = 1
@@ -51,6 +53,9 @@ local function InitDB()
         if type(ForeverRankDB[key]) ~= type(default) then ForeverRankDB[key] = default end
     end
     if type(ForeverRankDB.minimapAngle) ~= "number" then ForeverRankDB.minimapAngle = DEFAULT_MINIMAP_ANGLE end
+    -- The rank window: where the player left it, and which spells are opened in it.
+    if type(ForeverRankDB.window) ~= "table" then ForeverRankDB.window = {} end
+    if type(ForeverRankDB.window.expanded) ~= "table" then ForeverRankDB.window.expanded = {} end
 end
 
 local function IsEnglishClient()
@@ -672,6 +677,7 @@ local function ScanSpellbook()
             crit = snapshotCrit, spells = spells}
     end
     UpdateActionBarBadges()
+    if RefreshRankWindow then RefreshRankWindow() end
 end
 
 local function QueueSpellbookScan()
@@ -853,6 +859,7 @@ end
 local function PrintHelp()
     print(PREFIX .. "Commands:")
     print("  /frank - Best rank of each supported spell")
+    print("  /frank window - Open or close the rank window")
     print("  /frank options - Open the options")
     print("  /frank badges - Toggle action bar rank badges")
     print("  /frank crit - Toggle estimated critical strikes")
@@ -947,6 +954,345 @@ local function PrintDebug()
     if not ok then print(PREFIX .. "Debug stopped: " .. tostring(problem)) end
 end
 
+-- Rank window -----------------------------------------------------------------
+
+-- Lists every measured spell with its best rank. Clicking a spell shows or hides
+-- all of its ranks, and that choice is kept with the character.
+local ToggleRankWindow
+do
+    local WINDOW_NAME = "ForeverRankWindow"
+    local WIDTH, HEIGHT, ROW_HEIGHT = 480, 430, 18
+    local CONTENT_WIDTH = WIDTH - 46
+    -- Right edges of the number columns, measured from the left of a row.
+    local COLUMNS = {
+        {title = "Mana", right = 190},
+        {title = "Output", right = 255},
+        {title = "Per mana", right = 320},
+        {title = "Per cast sec", right = CONTENT_WIDTH - 4},
+    }
+    local BAR_LEFT, BAR_WIDTH = 328, 56
+    local window
+    local rows = {}
+    -- A drawing problem is reported once per session.
+    local drawFailed = false
+
+    -- One entry per spell name with its measured ranks, lowest rank first. Ranked
+    -- spells follow the rank cache, like the badges and tooltips do.
+    local function CollectSpells()
+        local spells, byName = {}, {}
+        for spellID, result in pairs(spellResults) do
+            local name = result.spellName
+            local entry = byName[name]
+            if not entry then
+                entry = {name = name, kind = result.kind, ranks = {}}
+                byName[name] = entry
+                spells[#spells + 1] = entry
+                for _, data in pairs(rankCache[name] or {}) do
+                    local ranked = spellResults[data.id]
+                    if ranked then entry.ranks[#entry.ranks + 1] = ranked end
+                end
+                table.sort(entry.ranks, function(a, b) return (a.rankNum or 0) < (b.rankNum or 0) end)
+            end
+            if not rankCache[name] and (not entry.unrankedID or spellID < entry.unrankedID) then
+                entry.ranks[1], entry.unrankedID = result, spellID
+            end
+        end
+        for _, entry in ipairs(spells) do
+            -- The most mana-efficient rank. Ties go to the higher rank, as in GetSpellRankLeaders.
+            for _, result in ipairs(entry.ranks) do
+                local top = entry.top
+                if not top or result.effPerMana > top.effPerMana or (result.effPerMana == top.effPerMana
+                        and (result.rankNum or 0) > (top.rankNum or 0)) then
+                    entry.top = result
+                end
+            end
+        end
+        table.sort(spells, function(a, b)
+            if a.kind ~= b.kind then return a.kind == "HEAL" end
+            return a.name < b.name
+        end)
+        return spells
+    end
+
+    -- The window's lines in order: a heading per kind, then each spell, then the
+    -- ranks of the spells the player has opened.
+    local function BuildItems()
+        local items, lastKind = {}, nil
+        local expanded = ForeverRankDB.window.expanded
+        for _, entry in ipairs(CollectSpells()) do
+            if entry.top then
+                if entry.kind ~= lastKind then
+                    lastKind = entry.kind
+                    items[#items + 1] = {type = "section", text = entry.kind == "HEAL" and "Healing" or "Damage"}
+                end
+                local open = expanded[entry.name] == true
+                items[#items + 1] = {type = "spell", entry = entry, expanded = open}
+                if open then
+                    for _, result in ipairs(entry.ranks) do
+                        items[#items + 1] = {type = "rank", entry = entry, result = result}
+                    end
+                end
+            end
+        end
+        return items
+    end
+
+    local function ShowItem(row, item)
+        row.item = item
+        row:EnableMouse(item.type == "spell")
+        row.title:SetText("")
+        row.label:SetText("")
+        row.summary:SetText("")
+        for _, cell in ipairs(row.cells) do cell:SetText("") end
+        row.bar:Hide()
+        if item.type == "section" then
+            row.title:SetText(item.text)
+        elseif item.type == "spell" then
+            local entry, top = item.entry, item.entry.top
+            local metric = entry.kind == "HEAL" and "HPM" or "DPM"
+            local tag = top.mode == "HYBRID" and " |cff88ccff[Direct+Periodic]|r"
+                or (top.mode == "ABSORB" and " |cff88ccff[Shield]|r" or "")
+            if top.isAoE then tag = tag .. " |cffaaaaaa(per target)|r" end
+            row.title:SetText((item.expanded and "- " or "+ ") .. "|cffffffff" .. entry.name .. "|r" .. tag)
+            if #entry.ranks > 1 then
+                row.summary:SetText(string.format("Best: |cff00ff00%s|r (%.2f %s)", top.rankText, top.effPerMana, metric))
+            else
+                row.summary:SetText(string.format("%.2f %s", top.effPerMana, metric))
+            end
+        else
+            local entry, result = item.entry, item.result
+            local isBest = result == entry.top
+            -- The same colors as the action bar badges.
+            local color = isBest and "00ff00" or (result == entry.ranks[#entry.ranks] and "ffd100" or "ffffff")
+            row.label:SetText(string.format("|cff%s%s|r", color, result.rankText ~= "" and result.rankText or "(no rank)"))
+            row.cells[1]:SetText(string.format("%.0f", result.manaCost))
+            row.cells[2]:SetText(string.format("%.0f", result.effectiveSingle))
+            row.cells[3]:SetText(string.format("%.2f", result.effPerMana))
+            row.cells[4]:SetText(string.format("%.1f", result.perCastSec))
+            -- How this rank's mana efficiency compares with the spell's best rank.
+            local share = entry.top.effPerMana > 0 and result.effPerMana / entry.top.effPerMana or 0
+            row.bar:SetWidth(math.max(1, BAR_WIDTH * math.min(1, share)))
+            if isBest then
+                row.bar:SetColorTexture(0.1, 0.8, 0.2, 0.8)
+            else
+                row.bar:SetColorTexture(0.45, 0.55, 0.7, 0.6)
+            end
+            row.bar:Show()
+        end
+    end
+
+    local function GetFooterText(lineCount)
+        if lineCount == 0 then
+            if not IsEnglishClient() then return GetLanguageNotice() end
+            if InCombatLockdown() then return "Spells are measured out of combat. This list fills in after the fight." end
+            return "No supported healing or damage spells found yet."
+        end
+        if InCombatLockdown() then return "In combat: showing your last measurement. It updates after combat." end
+        if insideInstance then return "Using values measured outside this instance." end
+        local legend = "Green: most mana-efficient rank. Gold: highest rank you know."
+        if ForeverRankDB.includeCrit then legend = legend .. " Output includes estimated crits." end
+        return legend
+    end
+
+    local function OnRowClick(row)
+        local item = row.item
+        if not item or item.type ~= "spell" then return end
+        InitDB()
+        local expanded = ForeverRankDB.window.expanded
+        expanded[item.entry.name] = not expanded[item.entry.name] or nil
+        RefreshRankWindow()
+    end
+
+    local function CreateRow(index)
+        local row = CreateFrame("Button", nil, window.content)
+        row:SetSize(CONTENT_WIDTH, ROW_HEIGHT)
+        local hover = row:CreateTexture(nil, "HIGHLIGHT")
+        hover:SetAllPoints()
+        hover:SetColorTexture(1, 1, 1, 0.08)
+        row.title = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        row.title:SetPoint("LEFT", row, "LEFT", 4, 0)
+        row.label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        row.label:SetPoint("LEFT", row, "LEFT", 22, 0)
+        row.summary = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        row.summary:SetPoint("RIGHT", row, "LEFT", CONTENT_WIDTH - 4, 0)
+        row.cells = {}
+        for column, info in ipairs(COLUMNS) do
+            local cell = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            cell:SetPoint("RIGHT", row, "LEFT", info.right, 0)
+            row.cells[column] = cell
+        end
+        row.bar = row:CreateTexture(nil, "ARTWORK")
+        row.bar:SetPoint("LEFT", row, "LEFT", BAR_LEFT, 0)
+        row.bar:SetHeight(8)
+        row:SetScript("OnClick", OnRowClick)
+        rows[index] = row
+        return row
+    end
+
+    local function Redraw()
+        InitDB()
+        local items = BuildItems()
+        for index, item in ipairs(items) do
+            local row = rows[index] or CreateRow(index)
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", window.content, "TOPLEFT", 0, -(index - 1) * ROW_HEIGHT)
+            ShowItem(row, item)
+            row:Show()
+        end
+        for index = #items + 1, #rows do rows[index]:Hide() end
+        local height = #items * ROW_HEIGHT
+        window.content:SetHeight(math.max(1, height))
+        -- Closing a spell can leave the list scrolled past its new end.
+        local overflow = math.max(0, height - (window.scroll:GetHeight() or 0))
+        if (window.scroll:GetVerticalScroll() or 0) > overflow then window.scroll:SetVerticalScroll(overflow) end
+        window.footer:SetText(GetFooterText(#items))
+    end
+
+    -- Scans call this, so a window that cannot be drawn must not stop them.
+    RefreshRankWindow = function()
+        if not window or not window:IsShown() then return end
+        local ok, problem = pcall(Redraw)
+        if not ok and not drawFailed then
+            drawFailed = true
+            print(PREFIX .. "The rank window could not be drawn: " .. tostring(problem))
+        end
+    end
+
+    local function SavePosition(frame)
+        local point, _, relativePoint, x, y = frame:GetPoint(1)
+        if type(point) == "string" and type(x) == "number" and type(y) == "number" then
+            InitDB()
+            ForeverRankDB.window.point = {point, type(relativePoint) == "string" and relativePoint or point, x, y}
+        end
+    end
+
+    local function RestorePosition(frame)
+        local saved = ForeverRankDB.window.point
+        frame:ClearAllPoints()
+        if type(saved) == "table" and type(saved[1]) == "string" and type(saved[2]) == "string"
+                and type(saved[3]) == "number" and type(saved[4]) == "number"
+                and pcall(frame.SetPoint, frame, saved[1], UIParent, saved[2], saved[3], saved[4]) then
+            return
+        end
+        frame:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
+    end
+
+    local function CreateWindow()
+        -- Blizzard's panel template gives the window the game's own border and title bar.
+        local ok, frame = pcall(CreateFrame, "Frame", WINDOW_NAME, UIParent, "DefaultPanelTemplate")
+        if not ok or type(frame) ~= "table" then
+            frame = CreateFrame("Frame", WINDOW_NAME, UIParent)
+            local background = frame:CreateTexture(nil, "BACKGROUND")
+            background:SetAllPoints()
+            background:SetColorTexture(0.06, 0.06, 0.06, 0.94)
+        end
+        frame:SetSize(WIDTH, HEIGHT)
+        frame:SetFrameStrata("HIGH")
+        frame:SetToplevel(true)
+        frame:SetClampedToScreen(true)
+        frame:EnableMouse(true)
+        frame:SetMovable(true)
+        frame:RegisterForDrag("LeftButton")
+        frame:SetScript("OnDragStart", frame.StartMoving)
+        frame:SetScript("OnDragStop", function(self)
+            self:StopMovingOrSizing()
+            SavePosition(self)
+        end)
+        RestorePosition(frame)
+        if type(frame.SetTitle) == "function" then
+            frame:SetTitle("ForeverRank")
+        else
+            local title = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+            title:SetPoint("TOP", frame, "TOP", 0, -6)
+            title:SetText("ForeverRank")
+        end
+
+        local closeOK, close = pcall(CreateFrame, "Button", nil, frame, "UIPanelCloseButtonDefaultAnchors")
+        if not closeOK or type(close) ~= "table" then
+            close = CreateFrame("Button", nil, frame)
+            close:SetSize(22, 22)
+            close:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -4, -2)
+            local label = close:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+            label:SetPoint("CENTER", close, "CENTER", 0, 0)
+            label:SetText("x")
+        end
+        -- Blizzard's own close handler does nothing for addon windows in combat.
+        close:SetScript("OnClick", function() frame:Hide() end)
+
+        local hint = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        hint:SetPoint("TOPLEFT", frame, "TOPLEFT", 14, -30)
+        hint:SetText("Click a spell to show or hide its ranks.")
+
+        local scrollOK, scroll = pcall(CreateFrame, "ScrollFrame", nil, frame, "ScrollFrameTemplate")
+        if not scrollOK or type(scroll) ~= "table" then
+            -- No scroll bar without the template, but the mouse wheel still scrolls.
+            scroll = CreateFrame("ScrollFrame", nil, frame)
+            scroll:EnableMouseWheel(true)
+            scroll:SetScript("OnMouseWheel", function(self, delta)
+                local target = (self:GetVerticalScroll() or 0) - delta * ROW_HEIGHT * 3
+                self:SetVerticalScroll(math.max(0, math.min(self:GetVerticalScrollRange() or 0, target)))
+            end)
+        end
+        -- Blizzard's scroll bar can hide itself while everything fits.
+        local bar = scroll.ScrollBar
+        if type(bar) == "table" and type(bar.SetHideIfUnscrollable) == "function" then
+            pcall(bar.SetHideIfUnscrollable, bar, true)
+        end
+        scroll:SetPoint("TOPLEFT", frame, "TOPLEFT", 12, -66)
+        scroll:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -34, 36)
+        local content = CreateFrame("Frame", nil, scroll)
+        content:SetSize(CONTENT_WIDTH, 1)
+        scroll:SetScrollChild(content)
+        frame.scroll, frame.content = scroll, content
+
+        local rankTitle = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        rankTitle:SetPoint("BOTTOMLEFT", scroll, "TOPLEFT", 22, 4)
+        rankTitle:SetText("Rank")
+        for _, info in ipairs(COLUMNS) do
+            local title = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+            title:SetPoint("BOTTOMRIGHT", scroll, "TOPLEFT", info.right, 4)
+            title:SetText(info.title)
+        end
+        local divider = frame:CreateTexture(nil, "ARTWORK")
+        divider:SetPoint("TOPLEFT", scroll, "TOPLEFT", 0, 2)
+        divider:SetPoint("TOPRIGHT", scroll, "TOPRIGHT", 0, 2)
+        divider:SetHeight(1)
+        divider:SetColorTexture(1, 1, 1, 0.15)
+
+        frame.footer = frame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+        frame.footer:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 14, 10)
+        frame.footer:SetWidth(WIDTH - 28)
+        frame.footer:SetJustifyH("LEFT")
+
+        -- Escape closes the frames named in this list.
+        if type(UISpecialFrames) == "table" then table.insert(UISpecialFrames, WINDOW_NAME) end
+        return frame
+    end
+
+    ToggleRankWindow = function()
+        InitDB()
+        if window then
+            if window:IsShown() then
+                window:Hide()
+                return
+            end
+            window:Show()
+        else
+            local ok, created = pcall(CreateWindow)
+            if not ok then
+                local partial = _G[WINDOW_NAME]
+                if type(partial) == "table" and partial.Hide then pcall(partial.Hide, partial) end
+                print(PREFIX .. "The rank window could not be opened: " .. tostring(created))
+                return
+            end
+            window = created
+            window:Show()
+        end
+        if cacheDirty then ScanSpellbook() end
+        RefreshRankWindow()
+    end
+end
+
 -- Options ---------------------------------------------------------------------
 
 local OPTIONS = {
@@ -957,7 +1303,7 @@ local OPTIONS = {
     {key = "includeCrit", label = "Include estimated critical strikes",
         tooltip = "Scales eligible spells by your spell crit chance, assuming crits deal 150% of normal output."},
     {key = "showMinimapButton", label = "Show minimap button",
-        tooltip = "Left-click opens these options, right-click prints the best-rank summary. "
+        tooltip = "Left-click opens the rank window, right-click opens these options. "
             .. "The AddOn Compartment on the minimap also lists ForeverRank."},
 }
 
@@ -978,15 +1324,15 @@ local function OpenOptions()
 end
 
 local function OnLauncherClick(mouseButton)
-    if mouseButton == "RightButton" then PrintSummary() else OpenOptions() end
+    if mouseButton == "RightButton" then OpenOptions() else ToggleRankWindow() end
 end
 
 local function ShowLauncherTooltip(owner)
     if not GameTooltip or type(owner) ~= "table" then return end
     GameTooltip:SetOwner(owner, "ANCHOR_LEFT")
     GameTooltip:AddLine("ForeverRank")
-    GameTooltip:AddLine("Left-click: Options", 1, 1, 1)
-    GameTooltip:AddLine("Right-click: Best rank summary", 1, 1, 1)
+    GameTooltip:AddLine("Left-click: Rank window", 1, 1, 1)
+    GameTooltip:AddLine("Right-click: Options", 1, 1, 1)
     if owner == minimapButton then GameTooltip:AddLine("Drag: Move this button", 0.7, 0.7, 0.7) end
     GameTooltip:Show()
 end
@@ -1222,6 +1568,8 @@ SlashCmdList["FOREVERRANK"] = function(msg)
     elseif cmd == "minimap" then
         SetOption("showMinimapButton", not ForeverRankDB.showMinimapButton)
         print(PREFIX .. "Minimap Button: " .. (ForeverRankDB.showMinimapButton and "ON" or "OFF"))
+    elseif cmd == "window" or cmd == "ranks" or cmd == "show" or cmd == "ui" then
+        ToggleRankWindow()
     elseif cmd == "options" or cmd == "config" or cmd == "settings" then
         OpenOptions()
     elseif cmd == "buttons" then

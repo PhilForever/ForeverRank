@@ -31,6 +31,228 @@ local function mockWidget(fields)
     return setmetatable(fields or {}, {__index = function() return noop end})
 end
 
+-- Strict widgets ----------------------------------------------------------------
+-- The mocks above accept any call. These only have the methods that the client's
+-- widget of the same type has (tests/widgets.lua), and they check the constants
+-- passed to the calls the addon relies on. A method, template or font that does
+-- not exist in the game then fails a test instead of passing unnoticed.
+local WIDGET_METHODS = (function()
+    local text = FOREVERRANK_WIDGET_API
+    if not text then
+        local file = assert(io.open("tests/widgets.lua", "rb"))
+        text = file:read("*a")
+        file:close()
+    end
+    local groups = assert(loadstring(text, "@tests/widgets.lua"))()
+    local function methods(...)
+        local names = {}
+        for _, group in ipairs({...}) do
+            for name in groups[group]:gmatch("%S+") do names[name] = true end
+        end
+        return names
+    end
+    return {
+        Frame = methods("Object", "ScriptRegion", "Frame"),
+        Button = methods("Object", "ScriptRegion", "Frame", "Button"),
+        CheckButton = methods("Object", "ScriptRegion", "Frame", "Button", "CheckButton"),
+        ScrollFrame = methods("Object", "ScriptRegion", "Frame", "ScrollFrame"),
+        FontString = methods("Object", "ScriptRegion", "Region", "FontString"),
+        Texture = methods("Object", "ScriptRegion", "Region", "Texture"),
+    }
+end)()
+
+local ANCHORS = {TOPLEFT = true, TOP = true, TOPRIGHT = true, LEFT = true, CENTER = true, RIGHT = true,
+    BOTTOMLEFT = true, BOTTOM = true, BOTTOMRIGHT = true}
+local DRAW_LAYERS = {BACKGROUND = true, BORDER = true, ARTWORK = true, OVERLAY = true, HIGHLIGHT = true}
+local STRATA = {BACKGROUND = true, LOW = true, MEDIUM = true, HIGH = true, DIALOG = true,
+    FULLSCREEN = true, FULLSCREEN_DIALOG = true, TOOLTIP = true}
+local MOUSE_BUTTONS = {LeftButton = true, RightButton = true, MiddleButton = true, Button4 = true, Button5 = true}
+-- Font objects the client's own XML inherits from.
+local FONTS = {GameFontNormal = true, GameFontNormalSmall = true, GameFontHighlight = true,
+    GameFontHighlightSmall = true, GameFontDisableSmall = true}
+
+-- Replaces a world's CreateFrame. Call it from newWorld's setup, before the addon loads.
+local function strictWidgets(world)
+    local state, env = world.state, world.env
+    -- kit.missing[template] makes a template unknown; kit.refuse(frameType, template) can refuse a frame.
+    local kit = {missing = {}}
+    local methods = {}
+
+    local function new(kind, name, parent, template)
+        local widget = setmetatable({kind = kind, name = name, parent = parent, template = template, shown = true,
+            scripts = {}, events = {}, points = {}, children = {}, regions = {}}, {__index = function(self, key)
+                -- As in the client, a method this widget type lacks is simply nil.
+                if not WIDGET_METHODS[self.kind][key] then return nil end
+                return methods[key] or noop
+            end})
+        local siblings = type(parent) == "table" and rawget(parent, (kind == "FontString" or kind == "Texture")
+            and "regions" or "children")
+        if siblings then siblings[#siblings + 1] = widget end
+        return widget
+    end
+
+    local function size(value, what)
+        assert(type(value) == "number" and value >= 0, what .. " must be a number")
+        return value
+    end
+
+    function methods:GetObjectType() return self.kind end
+    function methods:IsObjectType(kind)
+        return kind == self.kind or (kind == "Button" and self.kind == "CheckButton")
+            or (kind == "Frame" and self.kind ~= "FontString" and self.kind ~= "Texture")
+    end
+    function methods:IsForbidden() return false end
+    function methods:GetName() return self.name end
+    function methods:GetParent() return self.parent end
+    function methods:Show() self.shown = true end
+    function methods:Hide() self.shown = false end
+    function methods:SetShown(shown) self.shown = shown and true or false end
+    function methods:IsShown() return self.shown end
+    function methods:SetScript(name, handler)
+        assert(type(name) == "string" and name:find("^On%u"), "SetScript: script name")
+        assert(handler == nil or type(handler) == "function", name .. " needs a function")
+        self.scripts[name] = handler
+    end
+    function methods:GetScript(name) return self.scripts[name] end
+    function methods:RegisterEvent(event) self.events[event] = true end
+    function methods:RegisterUnitEvent(event) self.events[event] = true end
+    -- SetPoint(point [, relativeTo [, relativePoint]] [, x, y]), stored the way GetPoint reports it.
+    function methods:SetPoint(point, a, b, c, d)
+        assert(ANCHORS[point], "SetPoint: unknown point " .. tostring(point))
+        local relativeTo, relativePoint, x, y = self.parent, point, 0, 0
+        if type(a) == "number" then
+            x, y = a, b
+        elseif a ~= nil or b ~= nil then
+            relativeTo = a
+            if type(b) == "number" then x, y = b, c else relativePoint, x, y = b or point, c or 0, d or 0 end
+        end
+        assert(relativeTo == nil or type(relativeTo) == "table", "SetPoint: relative frame")
+        assert(ANCHORS[relativePoint], "SetPoint: unknown relative point " .. tostring(relativePoint))
+        assert(type(x) == "number" and type(y) == "number", "SetPoint: offsets")
+        for index, existing in ipairs(self.points) do
+            if existing[1] == point then
+                table.remove(self.points, index)
+                break
+            end
+        end
+        self.points[#self.points + 1] = {point, relativeTo, relativePoint, x, y}
+    end
+    function methods:ClearAllPoints() self.points = {} end
+    function methods:GetNumPoints() return #self.points end
+    function methods:GetPoint(index)
+        local anchor = self.points[index or 1]
+        if anchor then return anchor[1], anchor[2], anchor[3], anchor[4], anchor[5] end
+    end
+    function methods:SetAllPoints(target)
+        target = target or self.parent
+        self.points = {{"TOPLEFT", target, "TOPLEFT", 0, 0}, {"BOTTOMRIGHT", target, "BOTTOMRIGHT", 0, 0}}
+    end
+    function methods:SetSize(width, height) self.width, self.height = size(width, "width"), size(height, "height") end
+    function methods:SetWidth(width) self.width = size(width, "width") end
+    function methods:SetHeight(height) self.height = size(height, "height") end
+    function methods:GetWidth() return self.width or 0 end
+    function methods:GetHeight() return self.height or 0 end
+    function methods:SetText(text)
+        assert(type(text) == "string" or type(text) == "number", "SetText needs text")
+        self.text = tostring(text)
+    end
+    function methods:GetText() return self.text end
+    function methods:SetColorTexture(r, g, b, a)
+        for _, value in ipairs({r or false, g or false, b or false, a or 1}) do
+            assert(type(value) == "number" and value >= 0 and value <= 1, "SetColorTexture: color component")
+        end
+        self.color = {r, g, b, a or 1}
+    end
+    function methods:SetFrameStrata(strata)
+        assert(STRATA[strata], "SetFrameStrata: unknown strata " .. tostring(strata))
+        self.strata = strata
+    end
+    function methods:SetJustifyH(justify)
+        assert(justify == "LEFT" or justify == "CENTER" or justify == "RIGHT", "SetJustifyH: " .. tostring(justify))
+        self.justifyH = justify
+    end
+    function methods:RegisterForDrag(...)
+        for _, button in ipairs({...}) do assert(MOUSE_BUTTONS[button], "RegisterForDrag: " .. tostring(button)) end
+        self.dragButtons = {...}
+    end
+    function methods:RegisterForClicks(...)
+        for _, click in ipairs({...}) do
+            local button = tostring(click):gsub("Up$", ""):gsub("Down$", "")
+            assert(button ~= click and (button == "Any" or MOUSE_BUTTONS[button]), "RegisterForClicks: " .. tostring(click))
+        end
+    end
+    function methods:EnableMouse(enabled) self.mouse = enabled and true or false end
+    function methods:EnableMouseWheel(enabled) self.mouseWheel = enabled and true or false end
+    function methods:SetMovable(movable) self.movable = movable and true or false end
+    function methods:StartMoving() assert(self.movable, "StartMoving on a frame that is not movable") end
+    function methods:SetScrollChild(child)
+        assert(type(child) == "table" and child.kind == "Frame", "SetScrollChild needs a frame")
+        self.scrollChild = child
+    end
+    function methods:SetVerticalScroll(offset)
+        assert(type(offset) == "number", "SetVerticalScroll needs a number")
+        self.verticalScroll = offset
+    end
+    function methods:GetVerticalScroll() return self.verticalScroll or 0 end
+    function methods:GetVerticalScrollRange()
+        return math.max(0, (self.scrollChild and self.scrollChild.height or 0) - (self.height or 0))
+    end
+    function methods:CreateFontString(name, layer, template)
+        assert(layer == nil or DRAW_LAYERS[layer], "CreateFontString: unknown layer " .. tostring(layer))
+        if template ~= nil and not FONTS[template] then
+            error("CreateFontString: Couldn't find inherited node: " .. tostring(template))
+        end
+        return new("FontString", name, self, template)
+    end
+    function methods:CreateTexture(name, layer)
+        assert(layer == nil or DRAW_LAYERS[layer], "CreateTexture: unknown layer " .. tostring(layer))
+        return new("Texture", name, self)
+    end
+
+    -- The parts of Blizzard's templates the addon touches (Blizzard_SharedXML, build 71346).
+    local templates = {
+        DefaultPanelTemplate = {kind = "Frame", build = function(frame)
+            -- TitledPanelMixin comes with the template.
+            frame.SetTitle = function(self, title) self.panelTitle = title end
+            frame.width, frame.height = 338, 424
+        end},
+        UIPanelCloseButtonDefaultAnchors = {kind = "Button", build = function(button)
+            -- UIPanelCloseButton_OnClick ends in HideUIPanel, which does nothing for addons in combat.
+            button.scripts.OnClick = function(self)
+                if not state.combat then self.parent:Hide() end
+            end
+        end},
+        ScrollFrameTemplate = {kind = "ScrollFrame", build = function(scroll)
+            -- ScrollFrame_OnLoad adds a scroll bar with ScrollBarMixin and takes over the mouse wheel.
+            scroll.ScrollBar = new("Frame", nil, scroll)
+            scroll.ScrollBar.SetHideIfUnscrollable = function(self, hide) self.hideIfUnscrollable = hide end
+            scroll.scripts.OnMouseWheel = noop
+        end},
+    }
+
+    env.CreateFrame = function(frameType, name, parent, template)
+        assert(WIDGET_METHODS[frameType] and frameType ~= "FontString" and frameType ~= "Texture",
+            "CreateFrame: unknown frame type " .. tostring(frameType))
+        assert(name == nil or type(name) == "string", "CreateFrame: name")
+        assert(parent == nil or type(parent) == "table", "CreateFrame: parent")
+        if kit.refuse and kit.refuse(frameType, template) then error("CreateFrame: refused by the test") end
+        local known = template ~= nil and templates[template]
+        if template ~= nil and (not known or kit.missing[template]) then
+            error("CreateFrame: Couldn't find inherited node: " .. tostring(template))
+        end
+        assert(not known or known.kind == frameType, tostring(template) .. " is not a " .. frameType .. " template")
+        local frame = new(frameType, name, parent, template)
+        if known then known.build(frame) end
+        state.frames[#state.frames + 1] = frame
+        if name then env[name] = frame end
+        return frame
+    end
+    env.UIParent = new("Frame", "UIParent")
+    env.UISpecialFrames = {}
+    kit.new = new
+    return kit
+end
+
 local function newWorld(initialSpells, setup)
     local state = {
         spells = initialSpells or {}, book = {}, frames = {}, timers = {}, combat = false,
@@ -395,6 +617,14 @@ local function newWorld(initialSpells, setup)
     chunk("ForeverRank", {})
     world:event("ADDON_LOADED", "ForeverRank")
     return world
+end
+
+-- A world whose frames, font strings and textures are strict widgets.
+local function strictWorld(setup)
+    return newWorld(nil, function(w)
+        w.kit = strictWidgets(w)
+        if setup then setup(w) end
+    end)
 end
 
 local function tooltipText(tooltip)
@@ -1159,24 +1389,6 @@ test("the options panel cannot open in combat", function()
     equal(world:printed("Options open out of combat."), 1, "combat explanation")
 end)
 
-test("the AddOn Compartment entry opens options and prints the summary", function()
-    local world = newWorld(nil, function(w)
-        w.settings = w:settingsAPI()
-        w.tip = w:gameTooltip()
-    end)
-    local env = world.env
-    env.ForeverRank_OnAddonCompartmentClick("ForeverRank", "LeftButton")
-    equal(world.settings.opened, 77, "left click opens options")
-    env.ForeverRank_OnAddonCompartmentClick("ForeverRank", "RightButton")
-    equal(world:printed("Peak Mana Efficiency Summary"), 1, "right click prints the summary")
-    local menuButton = {}
-    env.ForeverRank_OnAddonCompartmentEnter("ForeverRank", menuButton)
-    equal(world.tip.owner, menuButton, "compartment tooltip owner")
-    equal(world.tip.shown, true, "compartment tooltip")
-    env.ForeverRank_OnAddonCompartmentLeave("ForeverRank", menuButton)
-    equal(world.tip.shown, false, "compartment tooltip hidden")
-end)
-
 test("the TOC's compartment hooks name real functions", function()
     if not io or not io.open then return end
     local file = io.open("ForeverRank.toc", "rb")
@@ -1256,12 +1468,14 @@ test("saved settings from 0.3.x keep their values", function()
 end)
 
 test("the addon only creates its documented globals", function()
-    local world = newWorld(nil, function(w) w:withMinimap() end)
+    local world = strictWorld(function(w) w:withMinimap() end)
     world:event("PLAYER_LOGIN")
+    world:slash("window")
     local allowed = {
         ForeverRankDB = true, SLASH_FOREVERRANK1 = true, SLASH_FOREVERRANK2 = true,
         ForeverRank_OnAddonCompartmentClick = true, ForeverRank_OnAddonCompartmentEnter = true,
         ForeverRank_OnAddonCompartmentLeave = true, ForeverRankMinimapButton = true,
+        ForeverRankWindow = true,
     }
     for key in pairs(world.env) do
         if not world.preloadGlobals[key] then assert(allowed[key], "unexpected global: " .. tostring(key)) end
@@ -1650,6 +1864,419 @@ test("/frank debug describes the tooltip under the mouse", function()
     world.tip.GetOwner = function() error("forbidden frame") end
     world:slash("debug")
     equal(world:printed("Debug stopped"), 1, "errors are reported instead of raised")
+end)
+
+-- Rank window -------------------------------------------------------------------
+
+local function plain(text)
+    return (tostring(text or ""):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""))
+end
+
+local function windowRows(world)
+    local window = assert(world.env.ForeverRankWindow, "the rank window does not exist")
+    local visible = {}
+    for _, row in ipairs(window.content.children) do
+        if row.shown then visible[#visible + 1] = row end
+    end
+    return visible
+end
+
+local function rowText(row)
+    local parts = {}
+    for _, region in ipairs({row.title, row.label, row.cells[1], row.cells[2], row.cells[3], row.cells[4], row.summary}) do
+        local text = plain(region.text)
+        if text ~= "" then parts[#parts + 1] = text end
+    end
+    return table.concat(parts, " | ")
+end
+
+-- What the rank window shows, one string per visible line.
+local function windowLines(world)
+    local lines = {}
+    for _, row in ipairs(windowRows(world)) do lines[#lines + 1] = rowText(row) end
+    return lines
+end
+
+local function clickSpell(world, name)
+    for _, row in ipairs(windowRows(world)) do
+        if plain(row.title.text):sub(3, 2 + #name) == name then
+            assert(row.mouse, name .. " does not take clicks")
+            row.scripts.OnClick(row, "LeftButton")
+            return
+        end
+    end
+    error("the rank window has no line for " .. name)
+end
+
+local function windowChild(world, template, kind)
+    for _, child in ipairs(world.env.ForeverRankWindow.children) do
+        if child.template == template and (not kind or child.kind == kind) then return child end
+    end
+end
+
+-- Touch: Rank 1 (60 for 25 mana) and Rank 4 (500 for 185). Bolt: two damage ranks.
+-- Gift: a heal without ranks.
+local function windowSpells(world)
+    penalisedRanks(world)
+    world:addSpell(7, "Bolt", 1, "Deals 100 Fire damage.", 50)
+    world:addSpell(8, "Bolt", 2, "Deals 300 Fire damage.", 100)
+    world:addSpell(9, "Gift", 1, "Heals the target for 90.", 30)
+    world.state.spells[9].rank = ""
+    world:learn(7)
+    world:learn(8)
+    world:learn(9)
+end
+
+test("the rank window lists every measured spell with its best rank", function()
+    local world = strictWorld()
+    windowSpells(world)
+    world:slash("window")
+    local window = world.env.ForeverRankWindow
+    equal(window and window.shown, true, "window shown")
+    equal(window.panelTitle, "ForeverRank", "window title")
+    equal(window.strata, "HIGH", "window strata")
+    equal(table.concat(windowLines(world), "\n"), table.concat({
+        "Healing",
+        "+ Gift | 3.00 HPM",
+        "+ Touch | Best: Rank 4 (2.70 HPM)",
+        "Damage",
+        "+ Bolt | Best: Rank 2 (3.00 DPM)",
+    }, "\n"), "window lines")
+    equal(window.footer.text, "Green: most mana-efficient rank. Gold: highest rank you know. "
+        .. "Output includes estimated crits.", "footer")
+    world:slash("crit")
+    world:drainTimers()
+    equal(window.footer.text, "Green: most mana-efficient rank. Gold: highest rank you know.", "footer without crits")
+    world:slash("crit")
+    world:drainTimers()
+    equal(window.content.height, 5 * 18, "content height")
+    equal(window.scroll.scrollChild, window.content, "scroll child")
+    equal(window.scroll.ScrollBar.hideIfUnscrollable, true, "the scroll bar hides while everything fits")
+    world:slash("window")
+    equal(window.shown, false, "the command closes the window again")
+    world:slash("ranks")
+    equal(window.shown, true, "and opens it again")
+    equal(world.env.ForeverRankWindow, window, "one window")
+    equal(world:printed("/frank window - Open or close the rank window"), 0, "help not printed")
+    world:slash("help")
+    equal(world:printed("/frank window - Open or close the rank window"), 1, "help names the command")
+end)
+
+test("clicking a spell shows its ranks, and the choice is kept with the character", function()
+    local world = strictWorld()
+    windowSpells(world)
+    world:slash("window")
+    clickSpell(world, "Touch")
+    local lines = windowLines(world)
+    equal(lines[3], "- Touch | Best: Rank 4 (2.70 HPM)", "opened spell")
+    equal(lines[4], "Rank 1 | 25 | 60 | 2.40 | 40.0", "low rank")
+    equal(lines[5], "Rank 4 | 185 | 500 | 2.70 | 333.3", "high rank")
+    equal(lines[6], "Damage", "the next heading follows")
+    local rows = windowRows(world)
+    near(rows[5].bar.width, 56, "the best rank's bar")
+    near(rows[4].bar.width, 56 * 2.4 / (500 / 185), "a weaker rank's bar")
+    equal(rows[5].bar.shown, true, "rank lines show a bar")
+    equal(rows[3].bar.shown, false, "spell lines show none")
+    equal(rows[4].mouse, false, "rank lines take no clicks")
+    equal(world.env.ForeverRankDB.window.expanded.Touch, true, "saved choice")
+    clickSpell(world, "Gift")
+    equal(windowLines(world)[3], "(no rank) | 30 | 90 | 3.00 | 60.0", "a spell without ranks has one line")
+
+    -- A reload hands the saved variables back as plain data.
+    local saved = reloaded(world.env.ForeverRankDB)
+    local again = strictWorld(function(w) w.env.ForeverRankDB = saved end)
+    windowSpells(again)
+    again:slash("window")
+    equal(windowLines(again)[3], "(no rank) | 30 | 90 | 3.00 | 60.0", "still open after a reload")
+    equal(windowLines(again)[5], "Rank 1 | 25 | 60 | 2.40 | 40.0", "both spells still open")
+    clickSpell(again, "Touch")
+    clickSpell(again, "Gift")
+    equal(#windowLines(again), 5, "closed again")
+    equal(next(again.env.ForeverRankDB.window.expanded), nil, "no choices left")
+end)
+
+test("an opened spell lists its ranks lowest first", function()
+    local world = strictWorld()
+    for _, rank in ipairs({5, 2, 8, 1, 7, 3, 6, 4}) do
+        world:addSpell(rank, "Ladder", rank, "Heals the target for " .. rank * 100 .. ".", rank * 40)
+        world:learn(rank)
+    end
+    world:slash("window")
+    clickSpell(world, "Ladder")
+    local lines = windowLines(world)
+    -- Equally efficient ranks: the higher one is the best, as on the badges.
+    equal(lines[2], "- Ladder | Best: Rank 8 (2.50 HPM)", "spell line")
+    for rank = 1, 8 do
+        equal(lines[2 + rank]:match("^Rank (%d+) |"), tostring(rank), "line " .. rank)
+    end
+    equal(world:private("GetSpellRankLeaders")("Ladder"), "Rank 8", "the badges agree")
+end)
+
+test("rank lines use the badge colors", function()
+    local world = strictWorld()
+    twoRanks(world)
+    world:slash("window")
+    clickSpell(world, "Badge Heal")
+    local rows = windowRows(world)
+    equal(rows[3].label.text, "|cff00ff00Rank 1|r", "the most efficient rank is green")
+    equal(rows[4].label.text, "|cffffd100Rank 2|r", "the highest rank is gold")
+    near(rows[3].bar.color[2], 0.8, "the best rank's bar is green")
+    near(rows[4].bar.width, 56 * 0.75 / 2, "the highest rank's bar")
+    equal(rowText(rows[2]), "- Badge Heal | Best: Rank 1 (2.00 HPM)", "spell line")
+end)
+
+test("the rank window marks shields, combined effects and per-target output", function()
+    local world = strictWorld()
+    world:addSpell(17, "Power Word: Shield", 1, "Absorbs 200 damage for 30 sec.")
+    world:addSpell(18, "Fireball", 1, "Causes 100 Fire damage and an additional 40 Fire damage over 12 sec.")
+    world:addSpell(19, "Prayer", 1, "Heals nearby party members for 120.")
+    world:learn(17)
+    world:learn(18)
+    world:learn(19)
+    world:slash("window")
+    equal(table.concat(windowLines(world), "\n"), table.concat({
+        "Healing",
+        "+ Power Word: Shield [Shield] | 2.00 HPM",
+        "+ Prayer (per target) | 1.20 HPM",
+        "Damage",
+        "+ Fireball [Direct+Periodic] | 1.40 DPM",
+    }, "\n"), "window lines")
+end)
+
+test("the rank window follows new measurements while it is open", function()
+    local world = strictWorld()
+    windowSpells(world)
+    world:slash("window")
+    clickSpell(world, "Touch")
+    world.state.spells[4].desc = "Heals a friendly target for 800."
+    world:event("UNIT_AURA", "player", {})
+    world:drainTimers()
+    equal(windowLines(world)[5], "Rank 4 | 185 | 800 | 4.32 | 533.3", "updated rank")
+    world:slash("window")
+    world.state.spells[4].desc = "Heals a friendly target for 500."
+    world:event("UNIT_AURA", "player", {})
+    world:drainTimers()
+    equal(rowText(world.env.ForeverRankWindow.content.children[5]), "Rank 4 | 185 | 800 | 4.32 | 533.3",
+        "a closed window is left alone")
+    world:slash("window")
+    equal(windowLines(world)[5], "Rank 4 | 185 | 500 | 2.70 | 333.3", "drawn again when it opens")
+end)
+
+test("the rank window opens in combat with the last measurement", function()
+    local world = strictWorld()
+    windowSpells(world)
+    world:scan()
+    world.state.combat = true
+    world.state.spells[4].desc = "Heals a friendly target for 800."
+    world:slash("window")
+    local window = world.env.ForeverRankWindow
+    equal(windowLines(world)[3], "+ Touch | Best: Rank 4 (2.70 HPM)", "values from before combat")
+    equal(window.footer.text, "In combat: showing your last measurement. It updates after combat.", "combat footer")
+    local close = assert(windowChild(world, "UIPanelCloseButtonDefaultAnchors"), "close button")
+    close.scripts.OnClick(close, "LeftButton")
+    equal(window.shown, false, "the close button works in combat")
+    world.state.combat = false
+    world:event("PLAYER_REGEN_ENABLED")
+    world:drainTimers()
+    world:slash("window")
+    equal(windowLines(world)[3], "+ Touch | Best: Rank 4 (4.32 HPM)", "measured again after combat")
+    assert(window.footer.text:find("Green: most mana-efficient rank.", 1, true), "footer after combat")
+end)
+
+test("inside an instance the rank window shows the values from outside and says so", function()
+    local world = strictWorld()
+    penalisedRanks(world)
+    world:scan()
+    world:enterInstance()
+    world:slash("window")
+    equal(windowLines(world)[2], "+ Touch | Best: Rank 4 (2.70 HPM)", "best rank from outside")
+    equal(world.env.ForeverRankWindow.footer.text, "Using values measured outside this instance.", "instance footer")
+end)
+
+test("the rank window explains an empty list", function()
+    local world = strictWorld()
+    world:slash("window")
+    equal(#windowLines(world), 0, "no lines")
+    equal(world.env.ForeverRankWindow.footer.text, "No supported healing or damage spells found yet.", "empty footer")
+    local spanish = strictWorld(function(w) w.env.GetLocale = function() return "esES" end end)
+    spanish:slash("window")
+    assert(spanish.env.ForeverRankWindow.footer.text:find("(esES) is not supported yet", 1, true), "language footer")
+    local fighting = strictWorld()
+    penalisedRanks(fighting)
+    fighting.state.combat = true
+    fighting:slash("window")
+    equal(fighting.env.ForeverRankWindow.footer.text,
+        "Spells are measured out of combat. This list fills in after the fight.", "nothing measured before combat")
+end)
+
+test("the rank window stays where the player dragged it", function()
+    local world = strictWorld()
+    world:slash("window")
+    local window = world.env.ForeverRankWindow
+    local point, relativeTo = window:GetPoint(1)
+    equal(point, "CENTER", "default point")
+    equal(relativeTo, world.env.UIParent, "default anchor")
+    window.scripts.OnDragStart(window, "LeftButton")
+    -- Where the client leaves a frame the player has dragged.
+    window.points = {{"TOPLEFT", nil, "TOPLEFT", 120, -80}}
+    window.scripts.OnDragStop(window)
+    equal(table.concat(world.env.ForeverRankDB.window.point, " "), "TOPLEFT TOPLEFT 120 -80", "saved position")
+
+    local again = strictWorld(function(w) w.env.ForeverRankDB = reloaded(world.env.ForeverRankDB) end)
+    again:slash("window")
+    local x, y, relativePoint
+    point, relativeTo, relativePoint, x, y = again.env.ForeverRankWindow:GetPoint(1)
+    equal(table.concat({point, relativePoint, x, y}, " "), "TOPLEFT TOPLEFT 120 -80", "restored position")
+    equal(relativeTo, again.env.UIParent, "restored anchor")
+    equal(again.env.ForeverRankWindow:GetNumPoints(), 1, "one anchor")
+
+    local damaged = strictWorld(function(w)
+        w.env.ForeverRankDB = {window = {point = {"NOWHERE", "TOPLEFT", 1, 2}, expanded = "yes"}}
+    end)
+    damaged:slash("window")
+    equal((damaged.env.ForeverRankWindow:GetPoint(1)), "CENTER", "an unusable saved position is ignored")
+    equal(damaged.env.ForeverRankWindow:GetNumPoints(), 1, "one anchor after the fallback")
+    equal(type(damaged.env.ForeverRankDB.window.expanded), "table", "unusable saved choices are reset")
+    equal(damaged:printed("could not be opened"), 0, "the window still opens")
+end)
+
+test("closing a spell keeps the list inside its scroll range", function()
+    local world = strictWorld()
+    windowSpells(world)
+    world:slash("window")
+    local scroll = world.env.ForeverRankWindow.scroll
+    scroll.height = 54
+    clickSpell(world, "Touch")
+    equal(world.env.ForeverRankWindow.content.height, 7 * 18, "seven lines")
+    scroll:SetVerticalScroll(72)
+    clickSpell(world, "Touch")
+    equal(scroll.verticalScroll, 36, "scrolled back to the new end")
+    scroll:SetVerticalScroll(10)
+    clickSpell(world, "Bolt")
+    equal(scroll.verticalScroll, 10, "opening a spell does not move the list")
+end)
+
+test("the rank window still works on a build without Blizzard's templates", function()
+    local world = strictWorld(function(w)
+        w.kit.missing.DefaultPanelTemplate = true
+        w.kit.missing.UIPanelCloseButtonDefaultAnchors = true
+        w.kit.missing.ScrollFrameTemplate = true
+    end)
+    windowSpells(world)
+    world:slash("window")
+    local window = world.env.ForeverRankWindow
+    equal(world:printed("could not be opened"), 0, "no failure message")
+    equal(#windowLines(world), 5, "lines")
+    local title, background = false, false
+    for _, region in ipairs(window.regions) do
+        if region.text == "ForeverRank" then title = true end
+        if region.kind == "Texture" and region.color and region.color[4] > 0.9 then background = true end
+    end
+    equal(title, true, "its own title")
+    equal(background, true, "its own background")
+    local close = assert(windowChild(world, nil, "Button"), "its own close button")
+    close.scripts.OnClick(close, "LeftButton")
+    equal(window.shown, false, "the close button closes it")
+    world:slash("window")
+    local scroll = window.scroll
+    equal(scroll.mouseWheel, true, "mouse wheel enabled")
+    scroll.height = 54
+    clickSpell(world, "Touch")
+    scroll.scripts.OnMouseWheel(scroll, -1)
+    equal(scroll.verticalScroll, 54, "one wheel step down")
+    scroll.scripts.OnMouseWheel(scroll, -1)
+    equal(scroll.verticalScroll, 72, "the wheel stops at the end")
+    scroll.scripts.OnMouseWheel(scroll, 1)
+    scroll.scripts.OnMouseWheel(scroll, 1)
+    equal(scroll.verticalScroll, 0, "and at the top")
+end)
+
+test("a rank window that cannot be built says so instead of raising an error", function()
+    local world = strictWorld(function(w)
+        w.kit.refuse = function(frameType) return frameType == "ScrollFrame" end
+    end)
+    world:slash("window")
+    equal(world:printed("The rank window could not be opened"), 1, "failure message")
+    equal(world.env.ForeverRankWindow.shown, false, "the unfinished window is hidden")
+    equal(#world.env.UISpecialFrames, 0, "not listed for Escape")
+    world.kit.refuse = nil
+    world:slash("window")
+    equal(world.env.ForeverRankWindow.shown, true, "a later try works")
+    equal(world:printed("The rank window could not be opened"), 1, "no second message")
+end)
+
+test("a rank window that cannot be drawn does not stop the measurements", function()
+    local world = strictWorld()
+    world:slash("window")
+    penalisedRanks(world)
+    world.kit.refuse = function(frameType) return frameType == "Button" end
+    world:event("UNIT_AURA", "player", {})
+    world:drainTimers()
+    equal(world:printed("The rank window could not be drawn"), 1, "the problem is reported")
+    equal(touchLeaders(world), "Rank 4", "the scan finished")
+    world:event("UNIT_AURA", "player", {})
+    world:drainTimers()
+    equal(world:printed("The rank window could not be drawn"), 1, "reported once")
+    world.kit.refuse = nil
+    world:event("UNIT_AURA", "player", {})
+    world:drainTimers()
+    equal(windowLines(world)[2], "+ Touch | Best: Rank 4 (2.70 HPM)", "drawn once it can be")
+end)
+
+test("Escape closes the rank window through the game's list of special frames", function()
+    local world = strictWorld()
+    world:slash("window")
+    world:slash("window")
+    world:slash("window")
+    equal(#world.env.UISpecialFrames, 1, "listed once")
+    equal(world.env[world.env.UISpecialFrames[1]], world.env.ForeverRankWindow, "the listed name leads to the window")
+end)
+
+test("the launchers open the rank window and the options", function()
+    local world = strictWorld(function(w)
+        w.settings = w:settingsAPI()
+        w.tip = w:gameTooltip()
+    end)
+    local env = world.env
+    env.ForeverRank_OnAddonCompartmentClick("ForeverRank", "LeftButton")
+    equal(env.ForeverRankWindow and env.ForeverRankWindow.shown, true, "left click opens the rank window")
+    env.ForeverRank_OnAddonCompartmentClick("ForeverRank", "LeftButton")
+    equal(env.ForeverRankWindow.shown, false, "left click closes it again")
+    equal(world.settings.opened, nil, "options stay closed")
+    env.ForeverRank_OnAddonCompartmentClick("ForeverRank", "RightButton")
+    equal(world.settings.opened, 77, "right click opens options")
+    equal(env.ForeverRankWindow.shown, false, "right click leaves the window alone")
+    local menuButton = {}
+    env.ForeverRank_OnAddonCompartmentEnter("ForeverRank", menuButton)
+    equal(world.tip.owner, menuButton, "compartment tooltip owner")
+    equal(world.tip.shown, true, "compartment tooltip")
+    equal(world.tip.lines[2][1], "Left-click: Rank window", "left click hint")
+    equal(world.tip.lines[3][1], "Right-click: Options", "right click hint")
+    env.ForeverRank_OnAddonCompartmentLeave("ForeverRank", menuButton)
+    equal(world.tip.shown, false, "compartment tooltip hidden")
+end)
+
+test("the minimap button and the badges only use what the client's widgets have", function()
+    local world = strictWorld(function(w)
+        w:withMinimap(140, 140)
+        w.tip = w:gameTooltip()
+    end)
+    twoRanks(world)
+    world.state.actions[1] = 1
+    local button = world.kit.new("CheckButton", "ActionButton1")
+    button.action = 1
+    world.env.ActionButton1 = button
+    world:event("PLAYER_LOGIN")
+    world:scan()
+    local minimapButton = world.env.ForeverRankMinimapButton
+    equal(minimapButton and minimapButton.shown, true, "minimap button")
+    equal(minimapButton.strata, "MEDIUM", "minimap button strata")
+    equal(#minimapButton.regions, 3, "minimap button textures")
+    equal(button.foreverRankBadge and button.foreverRankBadge.text, "|cff00ff00R1|r", "badge on a strict button")
+    minimapButton.scripts.OnEnter(minimapButton)
+    equal(world.tip.lines[4][1], "Drag: Move this button", "minimap tooltip")
+    minimapButton.scripts.OnClick(minimapButton, "LeftButton")
+    equal(world.env.ForeverRankWindow and world.env.ForeverRankWindow.shown, true, "a click opens the rank window")
 end)
 
 local failures = 0

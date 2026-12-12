@@ -21,6 +21,7 @@ def main() -> None:
     harness = (root / "tests" / "regression.lua").read_text(encoding="utf-8")
     lua = LuaRuntime(unpack_returned_tuples=True)
     lua.globals().FOREVERRANK_TEST_SOURCE = source
+    lua.globals().FOREVERRANK_WIDGET_API = (root / "tests" / "widgets.lua").read_text(encoding="utf-8")
     lua.execute(harness)
 
 

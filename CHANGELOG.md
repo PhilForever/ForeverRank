@@ -1,5 +1,15 @@
 # ForeverRank
 
+## v0.5.0
+
+### New
+
+- Rank window. Left-click the minimap button or the AddOn Compartment entry, or type `/frank window`, to see every measured spell with its most mana-efficient rank. Click a spell to show all of its ranks with mana cost, estimated output, output per mana and output per cast second. The spells you open and the window's position are saved with your character.
+
+### Changed
+
+- On the minimap button and the AddOn Compartment entry, left-click now opens the rank window and right-click opens the options. `/frank` still prints the best-rank summary.
+
 ## v0.4.1
 
 ### Fixed
