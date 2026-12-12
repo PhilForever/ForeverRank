@@ -1658,6 +1658,36 @@ test("the crit option still applies to measurements kept from outside", function
     near(again, 750 / 185, "crit option back on")
 end)
 
+test("measurements saved by a version that read spells differently are dropped", function()
+    local totem = "Summons a Stoneskin Totem with 5 health at the feet of the caster.  The totem protects party members "
+        .. "within 30 yards, reducing Physical damage taken by 4.  Lasts 5 min."
+    -- What 0.5.0 saved for a shaman: the totem as a heal of its own 5 health.
+    local source = newWorld()
+    source:addSpell(1, "Heal", 1, "Heals the target for 5.", 30)
+    source:learn(1)
+    source:scan()
+    local old = reloaded(source.env.ForeverRankDB)
+    equal(old.snapshot.format, 2, "the format this version saves")
+    old.snapshot.format = 1
+    old.snapshot.spells[8071] = reloaded(old.snapshot.spells[1])
+    local function shaman(setup)
+        local world = newWorld(nil, setup)
+        world:addSpell(8071, "Stoneskin Totem", 1, totem, 30)
+        world:learn(8071)
+        world:scan()
+        return world
+    end
+    -- Outside, the totem cannot be measured any more, and its old entry is not carried along.
+    local outside = shaman(function(w) w.env.ForeverRankDB = reloaded(old) end)
+    equal(outside.env.ForeverRankDB.snapshot.spells[8071], nil, "not kept for the next instance")
+    equal(outside.env.ForeverRankDB.snapshot.format, 2, "saved again in the new format")
+    equal(#outside:tooltip(8071).lines, 0, "no totem lines outside")
+    -- Inside an instance nothing of the old measurements is shown either.
+    local inside = shaman(startInside(reloaded(old)))
+    equal(#inside:tooltip(8071).lines, 0, "no totem lines inside an instance")
+    equal(inside:private("spellResults")[8071], nil, "the old measurement is not used")
+end)
+
 test("a saved snapshot from another format or language is ignored", function()
     local source = newWorld()
     penalisedRanks(source)
@@ -1921,6 +1951,7 @@ test("resurrections, fears and buffs are not compared as heals or damage", funct
         nil, "Resurrection")
     equal(values("Returns the spirit to the body, restoring a dead target to life with 400 health and 700 mana."),
         nil, "Ancestral Spirit")
+    equal(values("Brings a dead ally back to life, restoring 400 health and 700 mana."), nil, "a resurrection worded differently")
     equal(values("The caster lets out a psychic scream, causing 5 enemies within 8 yards to flee for 8 sec. "
         .. "Damage caused may interrupt the effect."), nil, "Psychic Scream")
     equal(values("Howl, causing 5 enemies within 10 yds to flee in terror for 6 sec. Damage caused may interrupt the effect."),
@@ -1941,6 +1972,168 @@ test("resurrections, fears and buffs are not compared as heals or damage", funct
     equal(#world:tooltip(7128).lines, 0, "nor on its other ranks")
     equal(world:private("GetSpellRankLeaders")("Inner Fire"), nil, "Inner Fire is not ranked")
     assert(#world:tooltip(133).lines > 0, "a damage spell with the same text is still measured")
+end)
+
+-- What a description's numbers are not ------------------------------------------
+-- The descriptions are the game's own, with the numbers of one of the spell's ranks.
+
+test("a totem's or a revived player's own health is not healing", function()
+    local world = newWorld()
+    local values = world:private("ParseSpellValues")
+    local silent = {
+        ["Stoneclaw Totem"] = "Summons a Stoneclaw Totem with 50 health at the feet of the caster for 15 sec that taunts "
+            .. "creatures within 8 yards to attack it.",
+        ["Earthbind Totem"] = "Summons an Earthbind Totem with 5 health at the feet of the caster for 45 sec that slows "
+            .. "the movement speed of enemies within 10 yards.",
+        ["Stoneskin Totem"] = "Summons a Stoneskin Totem with 5 health at the feet of the caster.  The totem protects party "
+            .. "members within 30 yards, reducing Physical damage taken by 4.  Lasts 5 min.",
+        ["Windwall Totem"] = "Summons a Windwall Totem with 5 health at the feet of the caster.  The totem protects party "
+            .. "members within 30 yards, reducing ranged damage taken by 32.  Lasts 5 min.",
+        ["Strength of Earth Totem"] = "Summons a Strength of Earth Totem with 5 health at the feet of the caster.  The totem "
+            .. "increases the strength of party or raid members within 30 yards by 7.  Lasts 5 min.",
+        ["Frost Resistance Totem"] = "Summons a Frost Resistance Totem with 5 health at the feet of the caster for 5 min.  "
+            .. "The totem increases party and raid members' frost resistance by 30, if within 30 yards.",
+        ["Windfury Totem"] = "Summons a Windfury Totem with 5 health at the feet of the caster. The totem enhances the melee "
+            .. "attacks of all party or raid members within 30 yards.  Each main hand hit has a 20% chance of granting the "
+            .. "attacker 1 extra attack with 95 extra melee attack power. Lasts 5 min.",
+        ["Tremor Totem"] = "Summons a Tremor Totem with 5 health at the feet of the caster that shakes the ground around it, "
+            .. "removing Fear, Charm and Sleep effects from party members within 30 yards.  Lasts 5 min.",
+        ["Sentry Totem"] = "Summons an immobile Sentry Totem with 100 health at your feet for 5 min that allows vision of "
+            .. "nearby area and warns of enemies that attack it.",
+        ["Decoy Totem"] = "Summons a Decoy Totem for 10 sec with 5 health at the feet of the target that will redirect the "
+            .. "next melee or ranged attack made against the target to the totem instead. The totem also grants the target "
+            .. "immunity to movement impairing effects for 10 sec.",
+        -- How often a totem attacks, or how long it keeps ticking, is not something these say.
+        ["Searing Totem"] = "Summons a Searing Totem with 5 health at your feet for 30 sec that repeatedly attacks an enemy "
+            .. "within 20 yards for 9 to 11 Fire damage.",
+        ["Healing Stream Totem"] = "Summons a Healing Stream Totem with 5 health at the feet of the caster for 5 min that "
+            .. "heals group members within 30 yards for 5 every 2 seconds.",
+        ["Magma Totem"] = "Summons a Magma Totem with 5 health at the feet of the caster for 20 sec that causes 20 Fire "
+            .. "damage to creatures within 8 yards every 2 seconds.",
+        ["Create Soulstone"] = "Creates a Minor Soulstone.  The Soulstone can be used to store one target's soul.  If the "
+            .. "target dies while their soul is stored, they will be able to resurrect with 400 health and 700 mana.\n\n"
+            .. "Conjured items disappear if logged out for more than 15 minutes.",
+    }
+    for name, description in pairs(silent) do
+        equal(values(description), nil, name)
+    end
+    -- A totem that names an amount per hit is read like the weapon enchant it gives, and as damage.
+    local flametongue = parse(world, "Summons a Flametongue Totem with 5 health at the feet of the caster. The totem enchants "
+        .. "all party or raid members' main-hand weapons with fire if they are within 30 yards. Each hit causes 6 to 22 "
+        .. "additional Fire damage, based on the speed of the weapon. Slower weapons cause more fire damage per swing. "
+        .. "Lasts 5 min.", "DIRECT", 14, 0)
+    equal(flametongue.kind, "DAMAGE", "Flametongue Totem deals damage")
+    -- A healthstone restores health when used; that amount is what the spell is for.
+    local stone = parse(world, "Creates a Healthstone that can be used to instantly restore 500 health.\n\n"
+        .. "Conjured items disappear if logged out for more than 15 minutes.", "DIRECT", 500, 0)
+    equal(stone.kind, "HEAL", "Create Healthstone")
+    -- No totem line reaches a tooltip or the rank comparison.
+    world:addSpell(8071, "Stoneskin Totem", 1, silent["Stoneskin Totem"], 30)
+    world:addSpell(8154, "Stoneskin Totem", 2, silent["Stoneskin Totem"], 60)
+    world:learn(8071)
+    world:learn(8154)
+    world:scan()
+    equal(#world:tooltip(8071).lines, 0, "no tooltip lines on a totem")
+    equal(world:private("GetSpellRankLeaders")("Stoneskin Totem"), nil, "totems are not ranked")
+end)
+
+test("rates, passed-on damage and other side numbers are not amounts", function()
+    local world = newWorld()
+    local values = world:private("ParseSpellValues")
+    local silent = {
+        ["Demon Skin"] = "Protects the caster, increasing armor by 40 and increases health regeneration by 3 health per "
+            .. "5 sec. for 30 min.",
+        ["Demon Armor"] = "Protects the caster, increasing armor by 210, Shadow resistance by 3 and increases health "
+            .. "regeneration by 7 health per 5 sec. for 30 min.",
+        ["Blessing of Sacrifice"] = "Places a Blessing on the party member, transfering 45 damage taken per hit to the "
+            .. "caster.  Lasts 30 sec.  Players may only have one Blessing on them per Paladin at any one time.",
+        ["Feedback"] = "The priest becomes surrounded with anti-magic energy.  Any successful spell cast against the priest "
+            .. "will burn 18 of the attacker's Mana, causing 1 Shadow damage for each point of Mana burned.  Lasts 15 sec.",
+        ["Curse of the Elements"] = "Curses the target for 5 min, reducing Magic resistances by 30 and increases Magic "
+            .. "damage taken by 4%. Only one Curse per Warlock can be active on any one target.",
+        ["Divine Storm"] = "An instant weapon attack that causes 110% of weapon damage to up to 4 enemies within 8 yards.  "
+            .. "The Divine Storm heals up to 3 party or raid members totaling 25% of the damage caused.",
+        ["Hammer of the Righteous"] = "Hammer the current target and up to 3 additional nearby targets, causing Holy damage "
+            .. "to each equal to 3 times the damage per second of your main hand weapon. Cooldown shared with Crusader Strike.",
+        ["Inner Fire"] = "A burst of Holy energy fills the caster, increasing armor by 315.  Each melee or ranged damage hit "
+            .. "against the priest will remove one charge.  Lasts 10 min or until 20 charges are used.",
+        ["a number that ends its sentence"] = "Reduces the target's armor by 100.  Damage caused may interrupt the effect.",
+        -- A long duration, as the game writes it for addons and as it draws it.
+        ["Oath of Light, as addons get it"] = "Swear an Oath to protect target ally for 1 |4hour:hrs;, increasing the "
+            .. "healing of your Holy Light on them by up to 220, your Flash of Light by up to 60, and your Holy Shock by up "
+            .. "to 120. Only one Oath of Light may be sworn by the Paladin at any one time.",
+        ["Oath of Light, as drawn"] = "Swear an Oath to protect target ally for 1 hour, increasing the healing of your Holy "
+            .. "Light on them by up to 220, your Flash of Light by up to 60, and your Holy Shock by up to 120.",
+        ["hours, abbreviated"] = "Protects the target ally for 2 hrs, increasing healing received by up to 220.",
+        ["days"] = "Protects the target ally for 3 |4day:days;, increasing healing received by up to 220.",
+    }
+    for name, description in pairs(silent) do
+        equal(values(description), nil, name)
+    end
+    -- Earth Shield heals; that its target gets "damaged" does not make it a damage spell.
+    local shield = parse(world, "Protects the target with an earthen shield, reducing casting or channeling time lost when "
+        .. "damaged by 30%  and causing attacks to heal the shielded target for 150.  This effect can only occur once every "
+        .. "few seconds.  9 charges. Lasts 10 min.  Earth Shield can only be placed on one target at a time.", "DIRECT", 150, 0)
+    equal(shield.kind, "HEAL", "Earth Shield")
+    -- Amounts of damage with at most a school between number and word are still read.
+    equal(parse(world, "Inflicts 5 damage and reduces the enemy target's movement speed by 50% for 10 sec.", "DIRECT", 5, 0).kind,
+        "DAMAGE", "Wing Clip")
+    parse(world, "Each strike adds 23 additional Fire damage.", "DIRECT", 23, 0)
+    parse(world, "Each strike adds 23 extra Fire damage.", "DIRECT", 23, 0)
+    parse(world, "Ice shards pelt the target area doing 200 Frost damage over 8 sec.", "PERIODIC", 0, 200, 8)
+    parse(world, "Heals the target of 45 damage over 15 sec.", "PERIODIC", 0, 45, 15)
+    parse(world, "Burns the enemy for 11 Fire damage and then an additional 20 Fire damage over 15 sec.", "HYBRID", 11, 20, 15)
+    parse(world, "Consecrates the land beneath the Paladin, doing 24 Holy damage over 8 sec to enemies who enter the area.",
+        "PERIODIC", 0, 24, 8)
+    parse(world, "Reduces the target's armor by 100.  Then deals 40 Shadow damage.", "DIRECT", 40, 0)
+    -- A buff that lasts hours next to a real amount leaves the amount alone.
+    parse(world, "Heals the target for 80 and protects it for 2 |4hour:hrs;.", "DIRECT", 80, 0)
+end)
+
+test("a tick with its duration in the next sentence is multiplied out", function()
+    local world = newWorld()
+    local values = world:private("ParseSpellValues")
+    local pet = parse(world, "Heals your pet 25 health every second while you focus.  Lasts 5 sec.", "PERIODIC", 0, 125, 5)
+    equal(pet.kind, "HEAL", "Mend Pet")
+    local drain = parse(world, "Transfers 10 health every 1 second from the target to the caster. Lasts 5 sec.",
+        "PERIODIC", 0, 50, 5)
+    equal(drain.kind, "DAMAGE", "Drain Life is what it takes from its target")
+    equal(parse(world, "Transfers 10 health every second from the target to the caster.  Lasts 15 sec.",
+        "PERIODIC", 0, 150, 15).kind, "DAMAGE", "Drain Life, later ranks")
+    equal(parse(world, "Transfers 11 health from the target to the caster every 3 sec.  Lasts 30 sec.",
+        "PERIODIC", 0, 110, 30).kind, "DAMAGE", "Siphon Life")
+    local flame = parse(world, "Summons a spellfire flame that moves toward the target, leaving a trail of spellfire. "
+        .. "This trail deals 20 Spellfire damage every second to nearby enemies. Lasts 10 sec.", "PERIODIC", 0, 200, 10)
+    equal(flame.isAoE, true, "Living Flame burns everyone nearby")
+    parse(world, "Deals 7 Fire damage every 3 sec.  Lasts 10 sec.", "PERIODIC", 0, 21, 10)
+    equal(parse(world, "The Voidwalker consumes nearby shadows to bolster its form, recovering 325 health over 10 sec.  "
+        .. "Cannot be used while in combat.", "PERIODIC", 0, 325, 10).kind, "HEAL", "Consume Shadows")
+    -- Without a duration in seconds after it, a tick stays a tick and is left out.
+    local silent = {
+        ["Healing Rain"] = "Selects the area 15 yards around target player, and heals all of target player's party members "
+            .. "within that area for 40 every second.",
+        ["Hurricane"] = "Creates a violent storm in the target area causing 69 Nature damage to enemies every 1 sec, and "
+            .. "increasing the time between attacks of enemies by 20%. Lasts 10. Druid must channel to maintain the spell.",
+        ["minutes"] = "Heals your pet 25 health every second.  Lasts 2 min.",
+        ["the duration first"] = "Lasts 8 sec.  Deals 5 Fire damage every second.",
+        ["Hellfire"] = "Ignites the area surrounding the caster, causing 86 Fire damage to himself and 86 Fire damage to all "
+            .. "nearby enemies every 1 sec.  Lasts 15 sec.",
+        ["Drain Mana"] = "Transfers 44 Mana every 1 sec from the target to the caster. Lasts 5 sec.",
+    }
+    for name, description in pairs(silent) do
+        equal(values(description), nil, name)
+    end
+    -- "Every few seconds" is not a schedule: Lightning Shield keeps its amount per charge.
+    parse(world, "The caster is surrounded by 3 balls of lightning.  When a spell, melee or ranged attack hits the caster, "
+        .. "the attacker will be struck for 13 Nature damage.  This expends one lightning ball.  Only one ball will fire "
+        .. "every few seconds.  Lasts 10 min.", "DIRECT", 13, 0)
+    -- Drain Life is a channel: its output per cast second is spread over its duration.
+    world:addSpell(689, "Drain Life", 1, "Transfers 10 health every 1 second from the target to the caster. Lasts 5 sec.",
+        55, {castMS = 0})
+    local result = world:evaluate(689)
+    equal(result.kind, "DAMAGE", "Drain Life is listed with the damage spells")
+    equal(result.isChanneled, true, "Drain Life is channelled")
+    near(result.perCastSec, 10, "50 damage over 5 seconds of channelling")
 end)
 
 test("Mana Burn counts the damage it deals, not the mana it destroys", function()

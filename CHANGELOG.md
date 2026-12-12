@@ -5,6 +5,17 @@
 ### New
 
 - ForeverRank now works in every language of the Forever client, not only English: German, Spanish (Spain and Latin America), French, Brazilian Portuguese, Russian, Korean, and Simplified and Traditional Chinese. Tooltips, rank badges, `/frank` and the rank window show the same numbers there as on an English client. ForeverRank's own labels are still in English.
+- Language support is new and could not be tried in the game in every language beforehand. If a spell gets no ForeverRank lines in your language, hover it, type `/frank debug` and post what it prints.
+
+### Fixed
+
+All of these came out of checking what ForeverRank reads from every class spell that costs mana, 1,282 of them.
+
+- Totems no longer show their own health as healing. Stoneskin, Strength of Earth, Stoneclaw, Earthbind, Windfury, Grace of Air, Windwall, Tremor, Sentry, Decoy and the resistance totems now get no ForeverRank lines or badges, and neither does Searing Totem, whose description does not say how often it attacks. Flametongue Totem shows its damage per hit instead of a heal.
+- Mend Pet, Drain Life, Siphon Life and Living Flame count every tick. Before, they showed a single tick or were left out. Drain Life and Siphon Life are listed with the damage spells.
+- No more lines for spells that have no output of their own to measure: Demon Skin and Demon Armor (health regeneration), Create Soulstone, Feedback, Curse of the Elements, Blessing of Sacrifice, Oath of Light, Healing Rain, Divine Storm and Hammer of the Righteous.
+- Earth Shield is treated as a heal, not as a damage spell.
+- Measurements saved by earlier versions are taken again, so none of the old readings linger. If you update while inside a dungeon, the values are marked **Measured inside this instance** until you leave it once.
 
 ### Changed
 

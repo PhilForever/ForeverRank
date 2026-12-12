@@ -16,7 +16,9 @@ local zoning = false
 local RefreshRankWindow
 
 local PREFIX = "|cff00ccff[ForeverRank]|r "
-local SNAPSHOT_FORMAT = 1
+-- Raised whenever spells are read differently than before, so that measurements a
+-- previous version saved are taken again instead of being shown inside instances.
+local SNAPSHOT_FORMAT = 2
 local NOTE_OUTSIDE = "|cffaaaaaaUsing values measured outside this instance.|r"
 local NOTE_INSIDE = "|cffaaaaaaMeasured inside this instance.|r"
 local ICON = "Interface\\Icons\\INV_Misc_Book_09"
@@ -364,6 +366,26 @@ end
 local NUMBER = "(%d+%.?%d*)"
 -- A number in front of one of these says how many or how far, not how much.
 local COUNTED = {"enem%a+", "targets?", "charges?", "yards?", "yds?"}
+-- Numbers that stand in a description without being what a cast puts out.
+local NOT_OUTPUT = {
+    -- What a summoned totem or a revived player has: "a Stoneclaw Totem with 50 health".
+    {"with %d+%.?%d* health", "with COUNT health"},
+    -- A rate that runs for as long as a buff lasts: "by 3 health per 5 sec".
+    {"%d+%.?%d* health per %d+%.?%d*", "COUNT health per COUNT"},
+    -- Damage someone takes that is passed on: "transfering 45 damage taken per hit to the caster".
+    {"%d+%.?%d* damage taken", "COUNT damage taken"},
+}
+
+-- "45 damage", "15 Fire damage", "23 additional Fire damage": a number with no more
+-- than a school between it and the word. Anything further apart, or in the next
+-- sentence, is a different statement: "reducing resistances by 30 and increases
+-- Magic damage taken", "armor by 315.  Each melee or ranged damage hit".
+local function PlainDamage(text)
+    for amount in text:gsub("additional ", ""):gsub("extra ", ""):gmatch(NUMBER .. "%s+%a*%s?damage") do
+        if not amount:find("%.$") then return amount end
+    end
+end
+
 local function ParseAmount(text)
     -- Percent-of-weapon/power values are not flat output. Keep slow percentages
     -- from interfering with otherwise readable damage amounts.
@@ -371,10 +393,14 @@ local function ParseAmount(text)
     for _, counted in ipairs(COUNTED) do
         text = text:gsub("%d+%.?%d* (" .. counted .. ")", "COUNT %1")
     end
+    for _, entry in ipairs(NOT_OUTPUT) do
+        text = text:gsub(entry[1], entry[2])
+    end
     local first, last = text:match(NUMBER .. " to " .. NUMBER)
     if first then return (tonumber(first) + tonumber(last)) / 2 end
     -- Remove timing clauses before looking for a flat amount introduced by 'for'.
     local amountText = text:gsub("for %d+%.?%d* sec", ""):gsub("for %d+%.?%d* min", "")
+        :gsub("for %d+%.?%d* ho?u?r", ""):gsub("for %d+%.?%d* day", "")
     local amount = amountText:match("for " .. NUMBER)
         or amountText:match("causing " .. NUMBER)
         or amountText:match("causes? " .. NUMBER)
@@ -383,7 +409,7 @@ local function ParseAmount(text)
         or amountText:match("restores? " .. NUMBER)
         or amountText:match("regenerates? " .. NUMBER)
         or amountText:match("^%s*" .. NUMBER)
-        or amountText:match(NUMBER .. "%s+[%a%s]-damage")
+        or PlainDamage(amountText)
         or amountText:match(NUMBER .. "%s+health")
     return amount and tonumber(amount) or nil
 end
@@ -400,6 +426,17 @@ local function ParsePeriodic(text)
         start, finish, duration = text:find("each second for " .. NUMBER .. " sec")
         interval = "1"
     end
+    if not start then
+        -- "Transfers 10 health every 1 second from the target to the caster. Lasts 5 sec.",
+        -- "25 health every second while you focus.  Lasts 5 sec.": the duration has its own sentence.
+        start, finish, interval = text:find("every " .. NUMBER .. " sec")
+        if not start then
+            start, finish = text:find("every second")
+            interval = "1"
+        end
+        duration = start and text:match("lasts " .. NUMBER .. " sec", finish)
+        if not duration then start = nil end
+    end
     if start then
         local tick = ParseAmount(text:sub(1, start - 1))
         interval, duration = tonumber(interval), tonumber(duration)
@@ -412,15 +449,19 @@ end
 local function ParseSpellValues(text, spellID)
     if localeShapes then return ParseByShape(text, spellID) end
     if not IsReadable(text) or type(text) ~= "string" or text == "" then return nil end
-    local clean = text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+    -- "|4hour:hrs;" is a plural the client only settles when it draws the text.
+    local clean = text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("|4([^:;]*)[^;]*;", "%1")
     repeat
         local changed
         clean, changed = clean:gsub("(%d),(%d)", "%1%2")
         if changed == 0 then break end
     until false
     local lower = clean:lower()
-    local healAt = lower:find("heal") or lower:find("restor") or lower:find("regenerat")
-    local damageAt = lower:find("damage")
+    -- Having "health" is not healing, and being "damaged" is not dealing damage.
+    local padded = lower .. " "
+    local healAt = padded:find("heal[^t]") or lower:find("restor") or lower:find("regenerat") or lower:find("recover")
+    -- A drain "transfers 10 health" from its target: that is the damage it deals.
+    local damageAt = padded:find("damage[^d]") or lower:find("transfers %d+%.?%d* health")
     if not healAt and not damageAt then return nil end
     if lower:find("mana") and not lower:find("health") and not damageAt then return nil end
     if lower:find("restores? %d+%.?%d* mana") then return nil end
@@ -430,6 +471,10 @@ local function ParseSpellValues(text, spellID)
             or lower:find("damage to the caster", 1, true) then return nil end
     -- A resurrection brings its target "to life with N health". That is not a heal to compare.
     if lower:find("to life", 1, true) then return nil end
+    -- Feedback deals "1 Shadow damage for each point of Mana burned": how much depends on the attacker.
+    if lower:find("for each point of mana", 1, true) then return nil end
+    -- A totem that "repeatedly attacks" for an amount does not say how often.
+    if lower:find("repeatedly attacks", 1, true) then return nil end
 
     local kind = (damageAt and (not healAt or damageAt < healAt)) and "DAMAGE" or "HEAL"
     local isAoE = lower:find("party members") or lower:find("nearby") or lower:find("all enemies")
@@ -470,7 +515,9 @@ local function ParseSpellValues(text, spellID)
     local periodic, duration = ParsePeriodic(lower)
     if periodic then return result("PERIODIC", 0, periodic, duration) end
     -- A tick value with an unrecognized schedule must not become a full cast.
-    if lower:find("every %d") or lower:find("each second") or lower:find("over %d") then return nil end
+    if lower:find("every %d") or lower:find("every second") or lower:find("each second") or lower:find("over %d") then
+        return nil
+    end
     local direct = ParseAmount(lower)
     -- Mana Burn: "For each mana destroyed in this way, the target takes 0.5 Shadow damage."
     local perMana = lower:match("for each mana %a+ in this way, the target takes " .. NUMBER)

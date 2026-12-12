@@ -59,6 +59,10 @@ AoE and chained effects show a single or primary-target amount. The addon does n
 
 Unsupported descriptions are omitted. These include ambiguous multi-effect output, damage-or-heal channels with an initial tick, self-and-enemy damage channels, and spells with ongoing mana consumption. Spells that are not cast for their output are left out too: resurrections, fears such as Psychic Scream, and Inner Fire. Mana Burn counts the damage it deals, not the mana it destroys.
 
+Numbers that are not what a cast puts out are ignored: the health of a summoned totem, the health a soulstone revives with, health regeneration "per 5 sec" from Demon Skin and Demon Armor, and the damage Blessing of Sacrifice passes on to the caster. A spell with nothing else to measure then gets no ForeverRank lines, which is the case for most totems. Totems that attack or tick on their own, such as Searing Totem, Magma Totem and Healing Stream Totem, are left out as well, because their descriptions do not say how often they do. Flametongue Totem shows its damage per hit, like Flametongue Weapon.
+
+Channels and drains that give an amount per second and their duration in a separate sentence count every tick: Drain Life, Siphon Life, Mend Pet and Living Flame. Drain Life and Siphon Life are listed as damage spells. Where no duration follows, as with Healing Rain, the spell is left out.
+
 ### Downranking
 
 WoW: Forever gives ranks far below your level less benefit from Spell Damage and Spell Healing. ForeverRank does not apply its own formula for that penalty. It compares the totals the game prints in each rank's tooltip. In the open world those totals already carry the penalty: in [the forum report](https://us.forums.blizzard.com/en/wow/t/bug-report-downranking-heals/2426509) described under [Dungeons, raids and battlegrounds](#dungeons-raids-and-battlegrounds), the Rank 1 spell's ticks matched its open-world tooltip (63 with 222 Spell Healing), not the 272 its dungeon tooltip showed. Inside instances the game's tooltips leave the penalty out, which is why ForeverRank does not measure there.
