@@ -43,6 +43,10 @@ local CHANNEL_FAMILIES = {
     5143, 689, 1120, 15407, 740, 402174, 10797, 5740, 16914, 1949, 10, 1510,
 }
 
+-- Their descriptions mention damage or health, but they are not spells to compare
+-- by output: Inner Fire, Psychic Scream and Resurrection.
+local NO_OUTPUT_FAMILIES = {588, 8122, 2006}
+
 local function IsReadable(value)
     return not (issecretvalue and issecretvalue(value))
 end
@@ -144,10 +148,15 @@ local function MatchesFamily(spellID, spellName, families)
 end
 
 local NUMBER = "(%d+%.?%d*)"
+-- A number in front of one of these says how many or how far, not how much.
+local COUNTED = {"enem%a+", "targets?", "charges?", "yards?", "yds?"}
 local function ParseAmount(text)
     -- Percent-of-weapon/power values are not flat output. Keep slow percentages
     -- from interfering with otherwise readable damage amounts.
     text = text:gsub("%d+%.?%d*%%", "PERCENT")
+    for _, counted in ipairs(COUNTED) do
+        text = text:gsub("%d+%.?%d* (" .. counted .. ")", "COUNT %1")
+    end
     local first, last = text:match(NUMBER .. " to " .. NUMBER)
     if first then return (tonumber(first) + tonumber(last)) / 2 end
     -- Remove timing clauses before looking for a flat amount introduced by 'for'.
@@ -204,6 +213,8 @@ local function ParseSpellValues(text)
     if lower:find("instantly") and lower:find("every") then return nil end
     if lower:find("damage to himself", 1, true) or lower:find("damage to herself", 1, true)
             or lower:find("damage to the caster", 1, true) then return nil end
+    -- A resurrection brings its target "to life with N health". That is not a heal to compare.
+    if lower:find("to life", 1, true) then return nil end
 
     local kind = (damageAt and (not healAt or damageAt < healAt)) and "DAMAGE" or "HEAL"
     local isAoE = lower:find("party members") or lower:find("nearby") or lower:find("all enemies")
@@ -246,6 +257,9 @@ local function ParseSpellValues(text)
     -- A tick value with an unrecognized schedule must not become a full cast.
     if lower:find("every %d") or lower:find("each second") or lower:find("over %d") then return nil end
     local direct = ParseAmount(lower)
+    -- Mana Burn: "For each mana destroyed in this way, the target takes 0.5 Shadow damage."
+    local perMana = lower:match("for each mana %a+ in this way, the target takes " .. NUMBER)
+    if direct and perMana then direct = direct * tonumber(perMana) end
     if direct then return result("DIRECT", direct) end
 end
 
@@ -307,7 +321,7 @@ local function EvaluateSpell(spellID, descText, critChance, tooltipLines)
     local manaCost = GetManaCost(spellID)
     if not manaCost then return nil end
     local spellName, castTime, rankText, rankNum = GetSpellMeta(spellID)
-    if not spellName then return nil end
+    if not spellName or MatchesFamily(spellID, spellName, NO_OUTPUT_FAMILIES) then return nil end
     local parsed = ParseSpellValues(descText)
     if not parsed then return nil end
     if parsed.duration > 0 and not parsed.isChanneled then
@@ -1040,7 +1054,9 @@ do
     local function ShowItem(row, item)
         row.item = item
         row:EnableMouse(item.type == "spell")
+        row.marker:SetText("")
         row.title:SetText("")
+        row.name:SetText("")
         row.label:SetText("")
         row.summary:SetText("")
         for _, cell in ipairs(row.cells) do cell:SetText("") end
@@ -1053,7 +1069,8 @@ do
             local tag = top.mode == "HYBRID" and " |cff88ccff[Direct+Periodic]|r"
                 or (top.mode == "ABSORB" and " |cff88ccff[Shield]|r" or "")
             if top.isAoE then tag = tag .. " |cffaaaaaa(per target)|r" end
-            row.title:SetText((item.expanded and "- " or "+ ") .. "|cffffffff" .. entry.name .. "|r" .. tag)
+            row.marker:SetText(item.expanded and "-" or "+")
+            row.name:SetText(entry.name .. tag)
             if #entry.ranks > 1 then
                 row.summary:SetText(string.format("Best: |cff00ff00%s|r (%.2f %s)", top.rankText, top.effPerMana, metric))
             else
@@ -1089,7 +1106,7 @@ do
         end
         if InCombatLockdown() then return "In combat: showing your last measurement. It updates after combat." end
         if insideInstance then return "Using values measured outside this instance." end
-        local legend = "Green: most mana-efficient rank. Gold: highest rank you know."
+        local legend = "Green: best per mana. Gold: highest rank."
         if ForeverRankDB.includeCrit then legend = legend .. " Output includes estimated crits." end
         return legend
     end
@@ -1111,8 +1128,13 @@ do
         hover:SetColorTexture(1, 1, 1, 0.08)
         row.title = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
         row.title:SetPoint("LEFT", row, "LEFT", 4, 0)
+        -- "+" and "-" differ in width, so they are centered in a slot of their own.
+        row.marker = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        row.marker:SetPoint("CENTER", row, "LEFT", 10, 0)
+        row.name = row:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+        row.name:SetPoint("LEFT", row, "LEFT", 20, 0)
         row.label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        row.label:SetPoint("LEFT", row, "LEFT", 22, 0)
+        row.label:SetPoint("LEFT", row, "LEFT", 30, 0)
         row.summary = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         row.summary:SetPoint("RIGHT", row, "LEFT", CONTENT_WIDTH - 4, 0)
         row.cells = {}
@@ -1246,7 +1268,7 @@ do
         frame.scroll, frame.content = scroll, content
 
         local rankTitle = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        rankTitle:SetPoint("BOTTOMLEFT", scroll, "TOPLEFT", 22, 4)
+        rankTitle:SetPoint("BOTTOMLEFT", scroll, "TOPLEFT", 30, 4)
         rankTitle:SetText("Rank")
         for _, info in ipairs(COLUMNS) do
             local title = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")

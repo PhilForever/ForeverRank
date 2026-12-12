@@ -57,7 +57,7 @@ Optional crit estimation assumes critical hits produce **150%** of normal output
 
 AoE and chained effects show a single or primary-target amount. The addon does not assume a target count or multiply the first target's output across diminishing jumps.
 
-Unsupported descriptions are omitted. These include ambiguous multi-effect output, damage-or-heal channels with an initial tick, self-and-enemy damage channels, and spells with ongoing mana consumption.
+Unsupported descriptions are omitted. These include ambiguous multi-effect output, damage-or-heal channels with an initial tick, self-and-enemy damage channels, and spells with ongoing mana consumption. Spells that are not cast for their output are left out too: resurrections, fears such as Psychic Scream, and Inner Fire. Mana Burn counts the damage it deals, not the mana it destroys.
 
 ### Downranking
 

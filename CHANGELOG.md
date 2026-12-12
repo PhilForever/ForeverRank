@@ -10,6 +10,11 @@
 
 - On the minimap button and the AddOn Compartment entry, left-click now opens the rank window and right-click opens the options. `/frank` still prints the best-rank summary.
 
+### Fixed
+
+- Resurrection spells, fears such as Psychic Scream, and Inner Fire are no longer treated as heals or damage spells, so they get no tooltip lines, badges or window entries.
+- Mana Burn counts the damage it deals instead of the mana it destroys.
+
 ## v0.4.1
 
 ### Fixed

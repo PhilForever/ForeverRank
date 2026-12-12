@@ -1866,6 +1866,41 @@ test("/frank debug describes the tooltip under the mouse", function()
     equal(world:printed("Debug stopped"), 1, "errors are reported instead of raised")
 end)
 
+test("resurrections, fears and buffs are not compared as heals or damage", function()
+    local world = newWorld()
+    local values = world:private("ParseSpellValues")
+    equal(values("Brings a dead player back to life with 1100 health and 1150 mana. Cannot be cast when in combat."),
+        nil, "Resurrection")
+    equal(values("Returns the spirit to the body, restoring a dead target to life with 400 health and 700 mana."),
+        nil, "Ancestral Spirit")
+    equal(values("The caster lets out a psychic scream, causing 5 enemies within 8 yards to flee for 8 sec. "
+        .. "Damage caused may interrupt the effect."), nil, "Psychic Scream")
+    equal(values("Howl, causing 5 enemies within 10 yds to flee in terror for 6 sec. Damage caused may interrupt the effect."),
+        nil, "Howl of Terror")
+    -- Counts and distances beside a real amount change nothing.
+    parse(world, "Deals 100 Fire damage to up to 3 targets within 10 yards.", "DIRECT", 100, 0)
+    parse(world, "Heals up to 5 party members within 30 yards for 100 to 120.", "DIRECT", 110, 0)
+    parse(world, "Strikes 3 enemies, causing 80 Nature damage.", "DIRECT", 80, 0)
+    -- Named spells are left out whatever their text says, on every rank.
+    world:addSpell(588, "Inner Fire", 1, "Deals 100 Fire damage.", 20)
+    world:addSpell(7128, "Inner Fire", 2, "Deals 200 Fire damage.", 30)
+    world:addSpell(133, "Fireball", 1, "Deals 100 Fire damage.", 20)
+    world:learn(588)
+    world:learn(7128)
+    world:learn(133)
+    world:scan()
+    equal(#world:tooltip(588).lines, 0, "no tooltip lines on Inner Fire")
+    equal(#world:tooltip(7128).lines, 0, "nor on its other ranks")
+    equal(world:private("GetSpellRankLeaders")("Inner Fire"), nil, "Inner Fire is not ranked")
+    assert(#world:tooltip(133).lines > 0, "a damage spell with the same text is still measured")
+end)
+
+test("Mana Burn counts the damage it deals, not the mana it destroys", function()
+    local world = newWorld()
+    parse(world, "Destroy 191 to 205 mana from a target. For each mana destroyed in this way, "
+        .. "the target takes 0.5 Shadow damage.", "DIRECT", 99, 0)
+end)
+
 -- Rank window -------------------------------------------------------------------
 
 local function plain(text)
@@ -1883,6 +1918,8 @@ end
 
 local function rowText(row)
     local parts = {}
+    local name = plain(row.name.text)
+    if name ~= "" then parts[1] = plain(row.marker.text) .. " " .. name end
     for _, region in ipairs({row.title, row.label, row.cells[1], row.cells[2], row.cells[3], row.cells[4], row.summary}) do
         local text = plain(region.text)
         if text ~= "" then parts[#parts + 1] = text end
@@ -1899,7 +1936,7 @@ end
 
 local function clickSpell(world, name)
     for _, row in ipairs(windowRows(world)) do
-        if plain(row.title.text):sub(3, 2 + #name) == name then
+        if plain(row.name.text):sub(1, #name) == name then
             assert(row.mouse, name .. " does not take clicks")
             row.scripts.OnClick(row, "LeftButton")
             return
@@ -1942,11 +1979,10 @@ test("the rank window lists every measured spell with its best rank", function()
         "Damage",
         "+ Bolt | Best: Rank 2 (3.00 DPM)",
     }, "\n"), "window lines")
-    equal(window.footer.text, "Green: most mana-efficient rank. Gold: highest rank you know. "
-        .. "Output includes estimated crits.", "footer")
+    equal(window.footer.text, "Green: best per mana. Gold: highest rank. Output includes estimated crits.", "footer")
     world:slash("crit")
     world:drainTimers()
-    equal(window.footer.text, "Green: most mana-efficient rank. Gold: highest rank you know.", "footer without crits")
+    equal(window.footer.text, "Green: best per mana. Gold: highest rank.", "footer without crits")
     world:slash("crit")
     world:drainTimers()
     equal(window.content.height, 5 * 18, "content height")
@@ -1977,6 +2013,10 @@ test("clicking a spell shows its ranks, and the choice is kept with the characte
     near(rows[4].bar.width, 56 * 2.4 / (500 / 185), "a weaker rank's bar")
     equal(rows[5].bar.shown, true, "rank lines show a bar")
     equal(rows[3].bar.shown, false, "spell lines show none")
+    equal(rows[3].marker.text, "-", "an opened spell's marker")
+    equal(rows[2].marker.text, "+", "a closed spell's marker")
+    equal(rows[4].marker.text, "", "rank lines have no marker")
+    equal(rows[5].marker.text, "", "nor does a line that showed a spell before")
     equal(rows[4].mouse, false, "rank lines take no clicks")
     equal(world.env.ForeverRankDB.window.expanded.Touch, true, "saved choice")
     clickSpell(world, "Gift")
@@ -2080,7 +2120,7 @@ test("the rank window opens in combat with the last measurement", function()
     world:drainTimers()
     world:slash("window")
     equal(windowLines(world)[3], "+ Touch | Best: Rank 4 (4.32 HPM)", "measured again after combat")
-    assert(window.footer.text:find("Green: most mana-efficient rank.", 1, true), "footer after combat")
+    assert(window.footer.text:find("Green: best per mana.", 1, true), "footer after combat")
 end)
 
 test("inside an instance the rank window shows the values from outside and says so", function()
