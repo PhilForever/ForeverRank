@@ -10,7 +10,7 @@ The addon compares supported ranks in your learned spellbook. Hovering an unlear
 
 Rank badges appear on ranked spells in your action bars, and on macros that cast one:
 
-- **Green:** The most mana-efficient rank in the comparison.
+- **Green:** The most mana-efficient rank in the comparison. With a [downranking limit](#downranking-limit), the most mana-efficient rank within it.
 - **Gold:** The highest learned rank in the comparison, when it is not also the most efficient.
 - **Grey:** Other learned ranks in the comparison.
 
@@ -23,11 +23,25 @@ Badges work on Blizzard's bars and on bar addons:
 
 Run `/frank buttons` to rescan and see how many buttons ForeverRank tracks.
 
+## Downranking limit
+
+The most mana-efficient rank is not always worth casting. Some spells, damage spells above all, give the most output per mana at a rank far too weak to fight with. In the game's data, before gear, Wrath does 15 to 17 damage for 10 mana at Rank 1 and 56 to 63 damage for 80 mana at Rank 6. Rank 1 is about twice as cheap per point of damage, and takes almost four casts to do what Rank 6 does in one.
+
+The **Downranking limit** option says how far below your highest rank a spell's best rank may be: no limit, which is the default, or 1 to 5 ranks. With a limit of 2 ranks and Rank 6 as your highest, the best rank is the most mana-efficient of Ranks 4, 5 and 6. The limit counts rank numbers down from the highest rank you know, whether or not you trained the ranks in between.
+
+With a limit set:
+
+- The green badge, the tooltip lines and `/frank` name the best rank within the limit. Where a rank below the limit is more mana-efficient still, the tooltip says **Best Within Your Limit** and **Best Rank Within Limit** in place of **Peak Mana Efficiency** and **Best Rank Known**.
+- The [rank window](#rank-window) still lists every rank, with the ranks below the limit greyed out.
+- Nothing is measured differently. Every rank keeps its own numbers.
+
+The limit is one setting per character for all spells, heals and damage alike. Set it in the [options](#options) or with `/frank limit 2`. `/frank limit off` removes it.
+
 ## Rank window
 
 Left-click the minimap button or the AddOn Compartment entry, or type `/frank window`, to open a window with every spell ForeverRank has measured: heals first, then damage spells, each with its most mana-efficient rank.
 
-Click a spell to show all of its ranks, and click it again to hide them. For each rank the window lists the mana cost, the estimated output (the heal or damage of one cast), the output per mana, and the output per cast second. A bar shows how each rank's mana efficiency compares with the spell's best rank. The colors match the badges: green for the most mana-efficient rank, gold for the highest rank you know.
+Click a spell to show all of its ranks, and click it again to hide them. For each rank the window lists the mana cost, the estimated output (the heal or damage of one cast), the output per mana, and the output per cast second. A bar shows how each rank's mana efficiency compares with the spell's most mana-efficient rank. The colors match the badges: green for the best rank, gold for the highest rank you know. With a [downranking limit](#downranking-limit) the window names the limit above the list, and the ranks below it are grey.
 
 The spells you opened stay open, and the window stays where you dragged it. Both are saved with your character. Escape closes the window.
 
@@ -85,6 +99,7 @@ Open **Options → AddOns → ForeverRank**, type `/frank options`, or use the F
 
 - **Show rank badges on action buttons**
 - **Include estimated critical strikes**
+- **Downranking limit**: no limit, or 1 to 5 ranks below your highest (see [Downranking limit](#downranking-limit))
 - **Show minimap button** (drag it around the minimap edge)
 
 On the minimap button and the AddOn Compartment entry, left-click opens the [rank window](#rank-window) and right-click opens the options.
@@ -96,6 +111,7 @@ On the minimap button and the AddOn Compartment entry, left-click opens the [ran
 - `/frank options` — Open the options.
 - `/frank badges` — Toggle action bar rank badges. `/frank bars` is an alias.
 - `/frank crit` — Toggle estimated crit scaling.
+- `/frank limit 2` — Set the [downranking limit](#downranking-limit) to a number of ranks from 1 to 5. `/frank limit off` or `/frank limit 0` removes it, and `/frank limit` alone shows it. `/frank downrank` is an alias.
 - `/frank minimap` — Toggle the minimap button.
 - `/frank buttons` — Rescan action bars and report how many buttons can show badges.
 - `/frank debug` — Describe the tooltip under your mouse: what the game reports for it and which spell ForeverRank found. Hover a spell or an action button first. Useful in bug reports.
@@ -115,4 +131,4 @@ Alternatively, install the optional Python dependency with `python -m pip instal
 python tests/run.py
 ```
 
-The suite checks parser totals, rank membership, refresh behavior, the measurements kept for instances, badge discovery on Blizzard and bar-addon buttons, macro and channel handling, the rank window, the options, and the other client languages with controlled client mocks. The language tests read Flash of Light as the game shows it in each of the nine languages, and load the shipped `ForeverRank_Shapes.lua` the way the client does. The window's widgets are strict mocks: they only have the methods listed in `tests/widgets.lua`, which is generated from the game client's own API documentation, so a call the client does not have fails a test. It does not replace in-game validation of tooltip values, combat restrictions, or every spell's mechanics.
+The suite checks parser totals, rank membership, refresh behavior, the measurements kept for instances, badge discovery on Blizzard and bar-addon buttons, macro and channel handling, the rank window, the options, the downranking limit, and the other client languages with controlled client mocks. The language tests read Flash of Light as the game shows it in each of the nine languages, and load the shipped `ForeverRank_Shapes.lua` the way the client does. The window's widgets are strict mocks: they only have the methods listed in `tests/widgets.lua`, which is generated from the game client's own API documentation, so a call the client does not have fails a test. It does not replace in-game validation of tooltip values, combat restrictions, or every spell's mechanics.

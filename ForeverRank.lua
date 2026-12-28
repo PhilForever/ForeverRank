@@ -22,7 +22,10 @@ local SNAPSHOT_FORMAT = 2
 local NOTE_OUTSIDE = "|cffaaaaaaUsing values measured outside this instance.|r"
 local NOTE_INSIDE = "|cffaaaaaaMeasured inside this instance.|r"
 local ICON = "Interface\\Icons\\INV_Misc_Book_09"
-local OPTION_DEFAULTS = {showBadges = true, includeCrit = true, showMinimapButton = true}
+local OPTION_DEFAULTS = {showBadges = true, includeCrit = true, showMinimapButton = true, downrankLimit = 0}
+-- The downranking limit: how many ranks below the highest rank a character knows
+-- may be picked as a spell's best rank. 0 leaves every rank in the running.
+local MAX_DOWNRANK_LIMIT = 5
 local DEFAULT_MINIMAP_ANGLE = 200
 
 -- Blizzard's own bars. Bar addons are found at runtime (see DiscoverActionButtons).
@@ -53,10 +56,20 @@ local function IsReadable(value)
     return not (issecretvalue and issecretvalue(value))
 end
 
+-- A downranking limit as it may be saved: a whole number of ranks, 0 for no limit.
+local function ReadDownrankLimit(value)
+    if type(value) == "number" and value >= 0 and value <= MAX_DOWNRANK_LIMIT and value == math.floor(value) then
+        return value
+    end
+end
+
 local function InitDB()
     if type(ForeverRankDB) ~= "table" then ForeverRankDB = {} end
     for key, default in pairs(OPTION_DEFAULTS) do
         if type(ForeverRankDB[key]) ~= type(default) then ForeverRankDB[key] = default end
+    end
+    if not ReadDownrankLimit(ForeverRankDB.downrankLimit) then
+        ForeverRankDB.downrankLimit = OPTION_DEFAULTS.downrankLimit
     end
     if type(ForeverRankDB.minimapAngle) ~= "number" then ForeverRankDB.minimapAngle = DEFAULT_MINIMAP_ANGLE end
     -- The rank window: where the player left it, and which spells are opened in it.
@@ -613,18 +626,46 @@ local function IsStoredResult(entry)
     return entry.manaCost > 0 and entry.execTime > 0
 end
 
+local function GetDownrankLimit()
+    return ForeverRankDB and ReadDownrankLimit(ForeverRankDB.downrankLimit) or 0
+end
+
+-- "No limit", "1 rank", "2 ranks": a limit as the options and the rank window name it.
+local function NameDownrankLimit(limit)
+    if limit <= 0 then return "No limit" end
+    return string.format("%d %s", limit, limit == 1 and "rank" or "ranks")
+end
+
+local function DescribeDownrankLimit(limit)
+    if limit <= 0 then return "Downranking limit: none. Any rank can be a spell's best rank." end
+    return string.format("Downranking limit: %s. A spell's best rank is picked from your highest rank "
+        .. "and the %s below it.", NameDownrankLimit(limit), limit == 1 and "one" or tostring(limit))
+end
+
+-- A spell's best rank is its most mana-efficient one, and with a downranking limit
+-- the most mana-efficient one of the highest rank and that many ranks below it.
+-- Ties go to the higher rank. Returns the best rank and its efficiency, the highest
+-- rank and its number, the number of measured ranks, the lowest rank number that
+-- was in the running, and whether a rank below it is more mana-efficient still.
 local function GetSpellRankLeaders(spellName)
     local ranks = rankCache[spellName]
-    if not ranks then return nil, 0, nil, 0, 0 end
-    local bestRank, bestEff, bestRankNum, maxRank, maxRankNum, count = nil, 0, 0, nil, 0, 0
+    if not ranks then return nil, 0, nil, 0, 0, 0, false end
+    local maxRank, maxRankNum, count = nil, 0, 0
     for name, data in pairs(ranks) do
         count = count + 1
-        if data.eff > bestEff or (data.eff == bestEff and data.rankNum > bestRankNum) then
-            bestRank, bestEff, bestRankNum = name, data.eff, data.rankNum
-        end
         if data.rankNum > maxRankNum then maxRank, maxRankNum = name, data.rankNum end
     end
-    return bestRank, bestEff, maxRank, maxRankNum, count
+    local limit = GetDownrankLimit()
+    local lowest = limit > 0 and maxRankNum - limit or 0
+    local bestRank, bestEff, bestRankNum, peakEff = nil, 0, 0, 0
+    for name, data in pairs(ranks) do
+        if data.eff > peakEff then peakEff = data.eff end
+        if data.rankNum >= lowest
+                and (data.eff > bestEff or (data.eff == bestEff and data.rankNum > bestRankNum)) then
+            bestRank, bestEff, bestRankNum = name, data.eff, data.rankNum
+        end
+    end
+    return bestRank, bestEff, maxRank, maxRankNum, count, lowest, peakEff > bestEff
 end
 
 -- Action buttons --------------------------------------------------------------
@@ -1020,12 +1061,15 @@ local function AnnotateSpellTooltip(tooltip, spellID, descriptionLines, castLine
     end
     if result.isAoE then tooltip:AddLine("|cffaaaaaaOutput shown per target.|r") end
     local known = spellIDMap[spellID]
-    local best, bestEff, _, _, count = GetSpellRankLeaders(result.spellName)
+    -- limited: the downranking limit keeps a more mana-efficient rank out of the running.
+    local best, bestEff, _, _, count, _, limited = GetSpellRankLeaders(result.spellName)
     if known and best and count > 1 then
         if best == result.rankText then
-            tooltip:AddDoubleLine("Downrank Status:", "|cff00ff00Peak Mana Efficiency|r")
+            tooltip:AddDoubleLine("Downrank Status:", limited and "|cff00ff00Best Within Your Limit|r"
+                or "|cff00ff00Peak Mana Efficiency|r")
         else
-            tooltip:AddDoubleLine("Best Rank Known:", string.format("|cffffd100%s|r (%.2f %s)", best, bestEff, metric))
+            tooltip:AddDoubleLine(limited and "Best Rank Within Limit:" or "Best Rank Known:",
+                string.format("|cffffd100%s|r (%.2f %s)", best, bestEff, metric))
         end
     end
     if note then tooltip:AddLine(note) end
@@ -1122,6 +1166,7 @@ local function PrintSummary()
     end
     ScanSpellbook()
     print(PREFIX .. "Peak Mana Efficiency Summary (/frank help for commands):")
+    if GetDownrankLimit() > 0 then print("  " .. DescribeDownrankLimit(GetDownrankLimit())) end
     if insideInstance and next(spellResults) then
         print("  You are inside an instance, so these are your values from outside it.")
     end
@@ -1151,6 +1196,8 @@ local function PrintHelp()
     print("  /frank options - Open the options")
     print("  /frank badges - Toggle action bar rank badges")
     print("  /frank crit - Toggle estimated critical strikes")
+    print(string.format("  /frank limit <0-%d> - How many ranks below your highest may be the best rank (0: no limit)",
+        MAX_DOWNRANK_LIMIT))
     print("  /frank minimap - Toggle the minimap button")
     print("  /frank buttons - Rescan action bars and report which buttons can show badges")
     print("  /frank debug - Describe the tooltip under your mouse, for bug reports")
@@ -1191,10 +1238,12 @@ local function DescribeTooltip()
         measured = measured + 1
         if insideInstance and not result.measuredInside then outside = outside + 1 end
     end
+    local limit = GetDownrankLimit()
     print(string.format("%sv%s, game %s (%s), %s. In combat: %s. Inside an instance: %s. "
-        .. "Spells measured: %d, %d of them outside this instance.", PREFIX, Shown(version or "?"), Shown(game),
-        Shown(build), Shown(GetLocale and GetLocale()), tostring(InCombatLockdown() and true or false),
-        tostring(insideInstance), measured, outside))
+        .. "Spells measured: %d, %d of them outside this instance. Downranking limit: %s.", PREFIX,
+        Shown(version or "?"), Shown(game), Shown(build), Shown(GetLocale and GetLocale()),
+        tostring(InCombatLockdown() and true or false), tostring(insideInstance), measured, outside,
+        limit > 0 and NameDownrankLimit(limit) or "none"))
 
     local tooltip = GameTooltip
     local data = tooltip and tooltip:IsShown() and tooltip.GetPrimaryTooltipData and tooltip:GetPrimaryTooltipData()
@@ -1267,6 +1316,8 @@ do
         {title = "Per cast sec", right = CONTENT_WIDTH - 4},
     }
     local BAR_LEFT, BAR_WIDTH = 328, 56
+    -- Ranks below the downranking limit.
+    local GREY = "808080"
     local window
     local rows = {}
     -- A drawing problem is reported once per session.
@@ -1294,13 +1345,13 @@ do
             end
         end
         for _, entry in ipairs(spells) do
-            -- The most mana-efficient rank. Ties go to the higher rank, as in GetSpellRankLeaders.
+            -- The best rank is the one the badges and tooltips name. A spell without
+            -- ranks has a single line, which is its best.
+            local best, _, _, _, _, lowest = GetSpellRankLeaders(entry.name)
+            entry.lowest, entry.peak = lowest, 0
             for _, result in ipairs(entry.ranks) do
-                local top = entry.top
-                if not top or result.effPerMana > top.effPerMana or (result.effPerMana == top.effPerMana
-                        and (result.rankNum or 0) > (top.rankNum or 0)) then
-                    entry.top = result
-                end
+                if result.effPerMana > entry.peak then entry.peak = result.effPerMana end
+                if not best or result.rankText == best then entry.top = result end
             end
         end
         table.sort(spells, function(a, b)
@@ -1361,18 +1412,24 @@ do
         else
             local entry, result = item.entry, item.result
             local isBest = result == entry.top
-            -- The same colors as the action bar badges.
+            -- A rank below the downranking limit stays listed, greyed out.
+            local outside = (result.rankNum or 0) < entry.lowest
+            -- Otherwise the same colors as the action bar badges.
             local color = isBest and "00ff00" or (result == entry.ranks[#entry.ranks] and "ffd100" or "ffffff")
+            if outside then color = GREY end
+            local numbers = outside and ("|cff" .. GREY .. "%s|r") or "%s"
             row.label:SetText(string.format("|cff%s%s|r", color, result.rankText ~= "" and result.rankText or "(no rank)"))
-            row.cells[1]:SetText(string.format("%.0f", result.manaCost))
-            row.cells[2]:SetText(string.format("%.0f", result.effectiveSingle))
-            row.cells[3]:SetText(string.format("%.2f", result.effPerMana))
-            row.cells[4]:SetText(string.format("%.1f", result.perCastSec))
-            -- How this rank's mana efficiency compares with the spell's best rank.
-            local share = entry.top.effPerMana > 0 and result.effPerMana / entry.top.effPerMana or 0
+            row.cells[1]:SetText(numbers:format(string.format("%.0f", result.manaCost)))
+            row.cells[2]:SetText(numbers:format(string.format("%.0f", result.effectiveSingle)))
+            row.cells[3]:SetText(numbers:format(string.format("%.2f", result.effPerMana)))
+            row.cells[4]:SetText(numbers:format(string.format("%.1f", result.perCastSec)))
+            -- How this rank's mana efficiency compares with the spell's most efficient rank.
+            local share = entry.peak > 0 and result.effPerMana / entry.peak or 0
             row.bar:SetWidth(math.max(1, BAR_WIDTH * math.min(1, share)))
             if isBest then
                 row.bar:SetColorTexture(0.1, 0.8, 0.2, 0.8)
+            elseif outside then
+                row.bar:SetColorTexture(0.5, 0.5, 0.5, 0.35)
             else
                 row.bar:SetColorTexture(0.45, 0.55, 0.7, 0.6)
             end
@@ -1389,6 +1446,8 @@ do
         if InCombatLockdown() then return "In combat: showing your last measurement. It updates after combat." end
         if insideInstance then return "Using values measured outside this instance." end
         local legend = "Green: best per mana. Gold: highest rank."
+        -- One line fits here, and the limit changes what the colors mean.
+        if GetDownrankLimit() > 0 then return legend .. " Grey: below your limit." end
         if ForeverRankDB.includeCrit then legend = legend .. " Output includes estimated crits." end
         return legend
     end
@@ -1450,6 +1509,8 @@ do
         local overflow = math.max(0, height - (window.scroll:GetHeight() or 0))
         if (window.scroll:GetVerticalScroll() or 0) > overflow then window.scroll:SetVerticalScroll(overflow) end
         window.footer:SetText(GetFooterText(#items))
+        local limit = GetDownrankLimit()
+        window.limit:SetText(limit > 0 and ("Downranking limit: " .. NameDownrankLimit(limit)) or "")
     end
 
     -- Scans call this, so a window that cannot be drawn must not stop them.
@@ -1526,6 +1587,9 @@ do
         local hint = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         hint:SetPoint("TOPLEFT", frame, "TOPLEFT", 14, -30)
         hint:SetText("Click a spell to show or hide its ranks.")
+        -- Names the downranking limit while one is set, above the last column.
+        frame.limit = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        frame.limit:SetPoint("TOPRIGHT", frame, "TOPLEFT", 12 + CONTENT_WIDTH - 4, -30)
 
         local scrollOK, scroll = pcall(CreateFrame, "ScrollFrame", nil, frame, "ScrollFrameTemplate")
         if not scrollOK or type(scroll) ~= "table" then
@@ -1606,6 +1670,16 @@ local OPTIONS = {
             .. "rank. Grey: other ranks."},
     {key = "includeCrit", label = "Include estimated critical strikes",
         tooltip = "Scales eligible spells by your spell crit chance, assuming crits deal 150% of normal output."},
+    -- An option with choices is a dropdown; the others are checkboxes.
+    {key = "downrankLimit", label = "Downranking limit",
+        tooltip = "How far below your highest rank a spell's best rank may be. Low ranks often give the most "
+            .. "output per mana, but too little output to be worth casting. With a limit of 2 ranks, the best "
+            .. "rank is picked from your highest rank and the two below it. The rank window still lists every rank.",
+        choices = function()
+            local container = Settings.CreateControlTextContainer()
+            for limit = 0, MAX_DOWNRANK_LIMIT do container:Add(limit, NameDownrankLimit(limit)) end
+            return container:GetData()
+        end},
     {key = "showMinimapButton", label = "Show minimap button",
         tooltip = "Left-click opens the rank window, right-click opens these options. "
             .. "The AddOn Compartment on the minimap also lists ForeverRank."},
@@ -1735,6 +1809,10 @@ end
 local function ApplyOption(key)
     if key == "showBadges" then
         QueueBadgeUpdate()
+    elseif key == "downrankLimit" then
+        -- The measurements stand. Only which rank counts as the best changes.
+        QueueBadgeUpdate()
+        RefreshRankWindow()
     elseif key == "includeCrit" then
         QueueSpellbookScan()
     elseif key == "showMinimapButton" then
@@ -1757,15 +1835,30 @@ local function RegisterOptions()
     InitDB()
     pcall(function()
         local category = Settings.RegisterVerticalLayoutCategory("ForeverRank")
-        local booleanType = Settings.VarType and Settings.VarType.Boolean or "boolean"
-        for _, option in ipairs(OPTIONS) do
+        local varTypes = Settings.VarType or {}
+        local function addOption(option)
+            local default = OPTION_DEFAULTS[option.key]
+            local varType = type(default) == "number" and (varTypes.Number or "number")
+                or (varTypes.Boolean or "boolean")
             local setting = Settings.RegisterAddOnSetting(category, "FOREVERRANK_" .. option.key:upper(), option.key,
-                ForeverRankDB, booleanType, option.label, OPTION_DEFAULTS[option.key])
+                ForeverRankDB, varType, option.label, default)
             if setting.SetValueChangedCallback then
                 setting:SetValueChangedCallback(function() ApplyOption(option.key) end)
             end
-            Settings.CreateCheckbox(category, setting, option.tooltip)
+            if option.choices then
+                Settings.CreateDropdown(category, setting, option.choices, option.tooltip)
+            else
+                Settings.CreateCheckbox(category, setting, option.tooltip)
+            end
             optionSettings[option.key] = setting
+        end
+        for _, option in ipairs(OPTIONS) do
+            if not option.choices then
+                addOption(option)
+            elseif Settings.CreateDropdown and Settings.CreateControlTextContainer then
+                -- A client without dropdowns keeps the checkboxes and /frank limit.
+                pcall(addOption, option)
+            end
         end
         Settings.RegisterAddOnCategory(category)
         settingsCategory = category
@@ -1862,7 +1955,8 @@ end)
 SLASH_FOREVERRANK1, SLASH_FOREVERRANK2 = "/frank", "/foreverrank"
 SlashCmdList["FOREVERRANK"] = function(msg)
     InitDB()
-    local cmd = (msg or ""):lower():match("^%s*(%S+)") or ""
+    local cmd, argument = (msg or ""):lower():match("^%s*(%S+)%s*(%S*)")
+    cmd, argument = cmd or "", argument or ""
     if cmd == "badges" or cmd == "bars" then
         SetOption("showBadges", not ForeverRankDB.showBadges)
         print(PREFIX .. "Action Bar Rank Badges: " .. (ForeverRankDB.showBadges and "ON" or "OFF"))
@@ -1872,6 +1966,19 @@ SlashCmdList["FOREVERRANK"] = function(msg)
     elseif cmd == "minimap" then
         SetOption("showMinimapButton", not ForeverRankDB.showMinimapButton)
         print(PREFIX .. "Minimap Button: " .. (ForeverRankDB.showMinimapButton and "ON" or "OFF"))
+    elseif cmd == "limit" or cmd == "downrank" then
+        local limit = (argument == "off" or argument == "none") and 0 or ReadDownrankLimit(tonumber(argument))
+        if limit then
+            SetOption("downrankLimit", limit)
+        elseif argument ~= "" then
+            print(string.format("%sThe downranking limit is a number of ranks from 1 to %d, or 0 for no limit. "
+                .. "For example: /frank limit 2", PREFIX, MAX_DOWNRANK_LIMIT))
+            return
+        end
+        print(PREFIX .. DescribeDownrankLimit(GetDownrankLimit()))
+        if argument == "" then
+            print(string.format("  Change it with /frank limit <0-%d>, or in the options.", MAX_DOWNRANK_LIMIT))
+        end
     elseif cmd == "window" or cmd == "ranks" or cmd == "show" or cmd == "ui" then
         ToggleRankWindow()
     elseif cmd == "options" or cmd == "config" or cmd == "settings" then

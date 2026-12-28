@@ -1,5 +1,17 @@
 # ForeverRank
 
+## v0.7.0
+
+### New
+
+- Downranking limit. A new option says how far below your highest rank a spell's best rank may be: no limit, as before, or 1 to 5 ranks. Low ranks often give the most output per mana while doing too little to be worth casting: before gear, Wrath's Rank 1 is about twice as cheap per point of damage as Rank 6 and does about a quarter of its damage. With a limit of 2 ranks and Rank 6 as your highest, the best rank is the most mana-efficient of Ranks 4, 5 and 6.
+- Set the limit under **Options → AddOns → ForeverRank** or with `/frank limit 2`. `/frank limit off` removes it. It is saved with your character and applies to all spells.
+- With a limit set, the green badge, the tooltip and `/frank` name the best rank within it. The rank window still lists every rank, with the ranks below the limit greyed out. Each rank's own numbers do not change.
+
+### Changed
+
+- The data for the other game languages was checked against game build 1.60.1.71619. None of it had to change.
+
 ## v0.6.0
 
 ### New

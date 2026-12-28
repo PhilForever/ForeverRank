@@ -529,10 +529,16 @@ local function newWorld(initialSpells, setup)
         env.LibStub.libraries[major or "LibActionButton-1.0"] = lib
         return lib
     end
-    function world:settingsAPI()
-        local settings = {checkboxes = {}, values = {}}
+    -- The client's settings panel, as far as addons reach it. It refuses what the
+    -- client refuses (Blizzard_Settings_Shared). options.dropdowns = false is a client
+    -- without dropdowns, options.containers = false one that cannot list a dropdown's
+    -- choices, and options.brokenDropdown makes building a dropdown raise an error.
+    function world:settingsAPI(options)
+        options = options or {}
+        local settings = {checkboxes = {}, dropdowns = {}, controls = {}, values = {}}
         env.Settings = {
-            VarType = {Boolean = "boolean"},
+            VarType = {Boolean = "boolean", Number = "number", String = "string"},
+            ControlType = {Radio = 1, Checkbox = 2},
             RegisterVerticalLayoutCategory = function(name)
                 settings.category = {name = name, ID = 77, GetID = function(self) return self.ID end}
                 return settings.category
@@ -540,24 +546,89 @@ local function newWorld(initialSpells, setup)
             RegisterAddOnSetting = function(category, variable, key, tbl, varType, label, default)
                 assert(category == settings.category, "setting category")
                 assert(type(tbl) == "table" and tbl == env.ForeverRankDB, "saved variable table")
+                assert(type(label) == "string", "a setting's name must be a string")
+                assert(type(variable) == "string", "a setting's variable must be a string")
+                assert(type(varType) == "string", "a setting's variable type must be a string")
+                assert(type(default) == varType, "a setting's default must have its variable type")
                 if tbl[key] == nil then tbl[key] = default end
                 local setting = {variable = variable, key = key, tbl = tbl, varType = varType,
                     label = label, default = default, notified = 0}
                 function setting:SetValueChangedCallback(fn) self.callback = fn end
                 function setting:SetValue(value)
-                    self.tbl[self.key] = value
+                    if self.tbl[self.key] ~= value then
+                        assert(type(value) == self.varType, "SetValue requires the setting's variable type")
+                        self.tbl[self.key] = value
+                    end
                     if self.callback then self.callback(self, value) end
                 end
-                function setting:NotifyUpdate() self.notified = self.notified + 1 end
+                -- Redraws the setting's control, and tells the setting's callback as well.
+                function setting:NotifyUpdate()
+                    self.notified = self.notified + 1
+                    if self.callback then self.callback(self, self.tbl[self.key]) end
+                end
                 settings.values[key] = setting
                 return setting
             end,
             CreateCheckbox = function(category, setting, tooltip)
+                assert(category == settings.category, "checkbox category")
+                assert(setting.varType == "boolean", "a checkbox needs a boolean setting")
                 settings.checkboxes[#settings.checkboxes + 1] = {key = setting.key, tooltip = tooltip}
+                settings.controls[#settings.controls + 1] = setting.key
             end,
             RegisterAddOnCategory = function(category) settings.registered = category end,
             OpenToCategory = function(id) settings.opened = id end,
         }
+        if options.dropdowns ~= false then
+            env.Settings.CreateControlTextContainer = options.containers ~= false and function()
+                local container = {data = {}}
+                function container:Add(value, label, tooltip)
+                    local choice = {text = label, label = label, tooltip = tooltip, value = value,
+                        controlType = env.Settings.ControlType.Radio}
+                    table.insert(self.data, choice)
+                    return choice
+                end
+                function container:GetData() return self.data end
+                return container
+            end
+            env.Settings.CreateDropdown = function(category, setting, choices, tooltip)
+                assert(category == settings.category, "dropdown category")
+                assert(choices ~= nil, "a dropdown needs its choices")
+                if options.brokenDropdown then error("this client cannot build the dropdown") end
+                local dropdown = {key = setting.key, tooltip = tooltip, setting = setting}
+                -- The client asks for the choices again each time it draws the dropdown.
+                function dropdown:choices()
+                    local list = choices()
+                    assert(type(list) == "table" and #list > 0, "a dropdown's choices must be a list")
+                    for _, choice in ipairs(list) do
+                        assert(choice.controlType == env.Settings.ControlType.Radio, "a choice of a single value")
+                        assert(type(choice.label) == "string" and choice.text == choice.label, "a choice's label")
+                        assert(type(choice.value) == setting.varType, "a choice's value must fit the setting")
+                    end
+                    return list
+                end
+                function dropdown:labels()
+                    local labels = {}
+                    for _, choice in ipairs(self:choices()) do labels[#labels + 1] = choice.label end
+                    return table.concat(labels, ", ")
+                end
+                -- What the closed dropdown shows. A value that is none of the choices reads "Custom".
+                function dropdown:selected()
+                    for _, choice in ipairs(self:choices()) do
+                        if choice.value == setting.tbl[setting.key] then return choice.label end
+                    end
+                    return "Custom"
+                end
+                function dropdown:choose(label)
+                    for _, choice in ipairs(self:choices()) do
+                        if choice.label == label then return setting:SetValue(choice.value) end
+                    end
+                    error("the dropdown has no choice named " .. tostring(label))
+                end
+                settings.dropdowns[#settings.dropdowns + 1] = dropdown
+                settings.controls[#settings.controls + 1] = setting.key
+                return dropdown
+            end
+        end
         return settings
     end
     function world:withMinimap(width, height)
@@ -2559,6 +2630,374 @@ test("the minimap button and the badges only use what the client's widgets have"
     equal(world.tip.lines[4][1], "Drag: Move this button", "minimap tooltip")
     minimapButton.scripts.OnClick(minimapButton, "LeftButton")
     equal(world.env.ForeverRankWindow and world.env.ForeverRankWindow.shown, true, "a click opens the rank window")
+end)
+
+-- Downranking limit ---------------------------------------------------------------
+
+-- Wrath as a level 43 druid has it: the lower the rank, the more damage per mana.
+-- Rank 1 1.60, Rank 2 1.13, Rank 3 0.84, Rank 4 0.81, Rank 5 0.70, Rank 6 0.74.
+local WRATH = {{"15 to 17", 10}, {"21 to 24", 20}, {"31 to 36", 40}, {"38 to 43", 50}, {"46 to 52", 70}, {"56 to 63", 80}}
+local function wrathRanks(world, known)
+    for rank, values in ipairs(WRATH) do
+        if not known or known[rank] then
+            world:addSpell(rank, "Wrath", rank, "Causes " .. values[1] .. " Nature damage to the target.", values[2])
+            world:learn(rank)
+        end
+    end
+end
+
+local function wrathLeaders(world)
+    return world:private("GetSpellRankLeaders")("Wrath")
+end
+
+test("a downranking limit picks the best rank from the highest ranks only", function()
+    local world = newWorld()
+    wrathRanks(world)
+    world:scan()
+    local best, eff, highest, highestNum, count, lowest, limited = wrathLeaders(world)
+    equal(best, "Rank 1", "without a limit the most mana-efficient rank is the best")
+    near(eff, 1.6, "its efficiency")
+    equal(lowest, 0, "every rank is in the running")
+    equal(limited, false, "no rank is held back")
+    for limit, rank in ipairs({"Rank 6", "Rank 4", "Rank 3", "Rank 2", "Rank 1"}) do
+        world.env.ForeverRankDB.downrankLimit = limit
+        best, eff, highest, highestNum, count, lowest, limited = wrathLeaders(world)
+        equal(best, rank, "best rank with a limit of " .. limit)
+        equal(highest, "Rank 6", "highest rank")
+        equal(highestNum, 6, "highest rank number")
+        equal(count, 6, "measured ranks")
+        equal(lowest, 6 - limit, "lowest rank in the running")
+        equal(limited, limit < 5, "whether a rank below the limit is more efficient")
+    end
+    near(eff, 1.6, "a limit that reaches Rank 1 finds it again")
+    world.env.ForeverRankDB.downrankLimit = 2
+    near(select(2, wrathLeaders(world)), 0.81, "efficiency of the best rank within the limit")
+end)
+
+test("the limit counts down from the highest rank a character knows", function()
+    -- Ranks 3 to 5 were never trained.
+    local world = newWorld()
+    wrathRanks(world, {[1] = true, [2] = true, [6] = true})
+    world.env.ForeverRankDB.downrankLimit = 2
+    world:scan()
+    equal((wrathLeaders(world)), "Rank 6", "Rank 2 is four ranks down")
+    world.env.ForeverRankDB.downrankLimit = 3
+    equal((wrathLeaders(world)), "Rank 6", "three ranks down reaches Rank 3, which is not known")
+    world.env.ForeverRankDB.downrankLimit = 4
+    equal((wrathLeaders(world)), "Rank 2", "four ranks down reaches Rank 2")
+    -- Equally efficient ranks: the higher one is the best, with a limit as without.
+    local ladder = newWorld()
+    for rank = 1, 8 do
+        ladder:addSpell(rank, "Ladder", rank, "Heals the target for " .. rank * 100 .. ".", rank * 40)
+        ladder:learn(rank)
+    end
+    ladder.env.ForeverRankDB.downrankLimit = 3
+    ladder:scan()
+    local best, _, _, _, _, lowest, limited = ladder:private("GetSpellRankLeaders")("Ladder")
+    equal(best, "Rank 8", "ties go to the higher rank")
+    equal(lowest, 5, "lowest rank in the running")
+    equal(limited, false, "no rank below the limit is more efficient")
+    -- A spell with fewer ranks than the limit reaches.
+    local short = newWorld()
+    twoRanks(short)
+    short.env.ForeverRankDB.downrankLimit = 5
+    short:scan()
+    equal((short:private("GetSpellRankLeaders")("Badge Heal")), "Rank 1", "all of a short spell's ranks stay in the running")
+    equal((short:private("GetSpellRankLeaders")("Unknown Spell")), nil, "a spell that was never measured has no best rank")
+    equal(select(6, short:private("GetSpellRankLeaders")("Unknown Spell")), 0, "and no lowest rank")
+end)
+
+test("with a limit the badges, tooltips and summary name the best rank within it", function()
+    local world = newWorld()
+    wrathRanks(world)
+    world.state.actions[1], world.state.actions[2], world.state.actions[3] = 1, 4, 6
+    local low, mid, top = world:button("ActionButton1", 1), world:button("ActionButton2", 2), world:button("ActionButton3", 3)
+    world:scan()
+    equal(low.foreverRankBadge.text, "|cff00ff00R1|r", "Rank 1 is the best rank at first")
+    equal(mid.foreverRankBadge.text, "|cffaaaaaaR4|r", "Rank 4 is one of the others")
+    equal(top.foreverRankBadge.text, "|cffffd100R6|r", "Rank 6 is the highest")
+    local reads = world.state.critReads
+    world:slash("limit 2")
+    world:drainTimers()
+    equal(world.env.ForeverRankDB.downrankLimit, 2, "saved limit")
+    equal(world:printed("Downranking limit: 2 ranks. A spell's best rank is picked from your highest rank "
+        .. "and the 2 below it."), 1, "confirmation")
+    equal(world:printed("Change it with"), 0, "no instructions after a change")
+    equal(world.state.critReads, reads, "nothing is measured again")
+    equal(low.foreverRankBadge.text, "|cffaaaaaaR1|r", "Rank 1 is out of the running")
+    equal(mid.foreverRankBadge.text, "|cff00ff00R4|r", "Rank 4 is the best rank now")
+    equal(top.foreverRankBadge.text, "|cffffd100R6|r", "the highest rank stays gold")
+
+    local text = tooltipText(world:tooltip(4))
+    assert(text:find("Downrank Status:\n|cff00ff00Best Within Your Limit|r", 1, true), "best rank's tooltip: " .. text)
+    assert(not text:find("Peak Mana Efficiency", 1, true), "Rank 4 is not the most efficient rank")
+    for _, id in ipairs({1, 6}) do
+        text = tooltipText(world:tooltip(id))
+        assert(text:find("Best Rank Within Limit:\n|cffffd100Rank 4|r (0.81 DPM)", 1, true),
+            "tooltip of Rank " .. id .. ": " .. text)
+        assert(not text:find("Best Rank Known", 1, true), "the limit is named on Rank " .. id)
+        assert(not text:find("Downrank Status", 1, true), "Rank " .. id .. " is not the best rank")
+    end
+    assert(tooltipText(world:tooltip(1)):find("|cffffffff1.60|r", 1, true), "Rank 1 still shows its own efficiency")
+
+    world:slash("")
+    equal(world:printed("Wrath|r: |cff00ff00Rank 4|r (0.81 DPM"), 1, "summary line")
+    equal(world:printed("| Highest: |cffffd100Rank 6|r"), 1, "summary names the highest rank")
+    equal(world:printed("  Downranking limit: 2 ranks."), 1, "summary names the limit")
+
+    -- One rank down: the highest rank is the better of the two, though not the most efficient of all.
+    world:slash("limit 1")
+    world:drainTimers()
+    equal(top.foreverRankBadge.text, "|cff00ff00R6|r", "the highest rank is the best rank")
+    equal(mid.foreverRankBadge.text, "|cffaaaaaaR4|r", "Rank 4 is out of the running")
+    assert(tooltipText(world:tooltip(6)):find("Downrank Status:\n|cff00ff00Best Within Your Limit|r", 1, true),
+        "the highest rank within the limit")
+
+    world:slash("limit off")
+    world:drainTimers()
+    equal(world.env.ForeverRankDB.downrankLimit, 0, "limit removed")
+    equal(world:printed("Downranking limit: none. Any rank can be a spell's best rank."), 1, "confirmation")
+    equal(low.foreverRankBadge.text, "|cff00ff00R1|r", "Rank 1 is the best rank again")
+    assert(tooltipText(world:tooltip(1)):find("Downrank Status:\n|cff00ff00Peak Mana Efficiency|r", 1, true),
+        "wording without a limit")
+    assert(tooltipText(world:tooltip(6)):find("Best Rank Known:\n|cffffd100Rank 1|r (1.60 DPM)", 1, true),
+        "other ranks without a limit")
+    world.state.prints = {}
+    world:slash("")
+    equal(world:printed("Downranking limit"), 0, "the summary only mentions a limit that is set")
+    equal(world:printed("Wrath|r: |cff00ff00Rank 1|r (1.60 DPM"), 1, "summary without a limit")
+end)
+
+test("a limit that holds no better rank back leaves the tooltip wording alone", function()
+    local world = newWorld()
+    -- Rank 1 is the most efficient of the two and one rank down is allowed.
+    twoRanks(world)
+    -- The highest rank is the most efficient: nothing below it matters.
+    world:addSpell(11, "Touch", 1, "Heals a friendly target for 60.", 25)
+    world:addSpell(14, "Touch", 4, "Heals a friendly target for 500.", 185)
+    world:learn(11)
+    world:learn(14)
+    world.env.ForeverRankDB.downrankLimit = 1
+    world:scan()
+    assert(tooltipText(world:tooltip(1)):find("Downrank Status:\n|cff00ff00Peak Mana Efficiency|r", 1, true), "best rank")
+    assert(tooltipText(world:tooltip(2)):find("Best Rank Known:\n|cffffd100Rank 1|r (2.00 HPM)", 1, true), "other rank")
+    assert(tooltipText(world:tooltip(14)):find("Downrank Status:\n|cff00ff00Peak Mana Efficiency|r", 1, true),
+        "a highest rank that is the most efficient")
+    assert(tooltipText(world:tooltip(11)):find("Best Rank Known:\n|cffffd100Rank 4|r (2.70 HPM)", 1, true),
+        "the rank below the limit names it")
+end)
+
+test("the options panel offers the downranking limit as a dropdown", function()
+    local world = strictWorld(function(w) w.settings = w:settingsAPI() end)
+    local settings = world.settings
+    equal(table.concat(settings.controls, ", "), "showBadges, includeCrit, downrankLimit, showMinimapButton",
+        "order of the options")
+    equal(#settings.checkboxes, 3, "checkboxes")
+    equal(#settings.dropdowns, 1, "dropdowns")
+    local dropdown, setting = settings.dropdowns[1], settings.values.downrankLimit
+    equal(dropdown.key, "downrankLimit", "dropdown setting")
+    equal(setting.variable, "FOREVERRANK_DOWNRANKLIMIT", "setting variable")
+    equal(setting.varType, "number", "setting type")
+    equal(setting.default, 0, "setting default")
+    equal(setting.label, "Downranking limit", "setting name")
+    equal(settings.values.showBadges.varType, "boolean", "checkbox settings stay boolean")
+    equal(dropdown:labels(), "No limit, 1 rank, 2 ranks, 3 ranks, 4 ranks, 5 ranks", "choices")
+    equal(dropdown:selected(), "No limit", "the default choice")
+    assert(dropdown.tooltip:find("With a limit of 2 ranks, the best rank is picked from your highest rank and the two below it.",
+        1, true), "the tooltip explains the limit")
+
+    wrathRanks(world)
+    world.state.actions[1], world.state.actions[2] = 1, 4
+    local low, mid = world:button("ActionButton1", 1), world:button("ActionButton2", 2)
+    world:scan()
+    world:slash("window")
+    clickSpell(world, "Wrath")
+    equal(windowLines(world)[2], "- Wrath | Best: Rank 1 (1.60 DPM)", "window before")
+    local reads = world.state.critReads
+    dropdown:choose("2 ranks")
+    equal(world.env.ForeverRankDB.downrankLimit, 2, "saved choice")
+    equal(windowLines(world)[2], "- Wrath | Best: Rank 4 (0.81 DPM)", "the open window follows at once")
+    world:drainTimers()
+    equal(mid.foreverRankBadge.text, "|cff00ff00R4|r", "the badges follow")
+    equal(low.foreverRankBadge.text, "|cffaaaaaaR1|r", "Rank 1 lost its green badge")
+    equal(world.state.critReads, reads, "nothing is measured again")
+
+    world:slash("limit 3")
+    equal(setting.notified, 1, "the panel is told about a slash command")
+    equal(dropdown:selected(), "3 ranks", "and shows the new limit")
+    equal(windowLines(world)[2], "- Wrath | Best: Rank 3 (0.84 DPM)", "the window follows the slash command")
+    world:slash("limit none")
+    equal(dropdown:selected(), "No limit", "no limit again")
+    -- A value that is no limit at all, set past the addon, reads as no limit and is cleaned up.
+    world.env.ForeverRankDB.downrankLimit = 2.5
+    equal((wrathLeaders(world)), "Rank 1", "not a limit")
+    world:slash("help")
+    equal(world.env.ForeverRankDB.downrankLimit, 0, "cleaned up by the next command")
+end)
+
+test("a client without dropdowns keeps its checkboxes and the slash command", function()
+    for label, options in pairs({missing = {dropdowns = false}, unlisted = {containers = false},
+            broken = {brokenDropdown = true}}) do
+        local world = newWorld(nil, function(w) w.settings = w:settingsAPI(options) end)
+        local settings = world.settings
+        equal(settings.registered and settings.registered.name, "ForeverRank", label .. ": options registered")
+        equal(table.concat(settings.controls, ", "), "showBadges, includeCrit, showMinimapButton", label .. ": checkboxes")
+        equal(#settings.dropdowns, 0, label .. ": no dropdown")
+        -- A client that has no dropdowns is not asked for a setting it cannot show.
+        equal(settings.values.downrankLimit ~= nil, label == "broken", label .. ": limit setting")
+        wrathRanks(world)
+        world:scan()
+        world:slash("limit 2")
+        equal((wrathLeaders(world)), "Rank 4", label .. ": the limit still works")
+        world:slash("options")
+        equal(settings.opened, 77, label .. ": the options still open")
+        world:slash("badges")
+        equal(settings.values.showBadges.notified, 1, label .. ": checkboxes stay in step")
+    end
+end)
+
+test("a saved limit that is not a whole number of ranks from 0 to 5 means no limit", function()
+    for _, saved in ipairs({-1, 6, 2.5, 0.5, "2", true}) do
+        local world = newWorld(nil, function(w) w.env.ForeverRankDB = {downrankLimit = saved} end)
+        equal(world.env.ForeverRankDB.downrankLimit, 0, "saved " .. tostring(saved))
+    end
+    for saved = 0, 5 do
+        local world = newWorld(nil, function(w) w.env.ForeverRankDB = reloaded({downrankLimit = saved}) end)
+        equal(world.env.ForeverRankDB.downrankLimit, saved, "a saved limit of " .. saved .. " is kept")
+    end
+    local world = newWorld(nil, function(w) w.env.ForeverRankDB = {showBadges = false} end)
+    equal(world.env.ForeverRankDB.downrankLimit, 0, "settings from a version without the limit")
+    equal(world.env.ForeverRankDB.showBadges, false, "keep their other values")
+    wrathRanks(world)
+    world:scan()
+    equal((wrathLeaders(world)), "Rank 1", "and behave as before")
+end)
+
+test("/frank limit explains itself and refuses what is not a limit", function()
+    local world = newWorld()
+    world:slash("limit")
+    equal(world:printed("Downranking limit: none. Any rank can be a spell's best rank."), 1, "current limit")
+    equal(world:printed("Change it with /frank limit <0-5>, or in the options."), 1, "how to change it")
+    world:slash("limit 1")
+    equal(world.env.ForeverRankDB.downrankLimit, 1, "one rank")
+    equal(world:printed("Downranking limit: 1 rank. A spell's best rank is picked from your highest rank "
+        .. "and the one below it."), 1, "wording for one rank")
+    for count, bad in ipairs({"6", "-1", "2.5", "two", "1e9", "ranks"}) do
+        world:slash("limit " .. bad)
+        equal(world.env.ForeverRankDB.downrankLimit, 1, "limit after " .. bad)
+        equal(world:printed("The downranking limit is a number of ranks from 1 to 5, or 0 for no limit. "
+            .. "For example: /frank limit 2"), count, "explanation after " .. bad)
+    end
+    equal(world:printed("Downranking limit: 1 rank."), 1, "a refused limit is not confirmed")
+    world:slash("limit")
+    equal(world:printed("Downranking limit: 1 rank."), 2, "the current limit on request")
+    world:slash("downrank 5")
+    equal(world.env.ForeverRankDB.downrankLimit, 5, "the other name of the command, and the largest limit")
+    world:slash("  LIMIT   OFF")
+    equal(world.env.ForeverRankDB.downrankLimit, 0, "off, in any case and spacing")
+    world:slash("limit 3")
+    world:slash("limit 0")
+    equal(world.env.ForeverRankDB.downrankLimit, 0, "0 is no limit")
+    world:slash("limit 4 ranks please")
+    equal(world.env.ForeverRankDB.downrankLimit, 4, "words after the number are ignored")
+    equal(world:printed("Peak Mana Efficiency Summary"), 0, "none of this prints the summary")
+    world:slash("help")
+    equal(world:printed("/frank limit <0-5> - How many ranks below your highest may be the best rank (0: no limit)"), 1,
+        "help names the command")
+    -- Bug reports about the best rank need to say which limit was set.
+    world:slash("debug")
+    equal(world:printed("0 of them outside this instance. Downranking limit: 4 ranks."), 1, "debug names the limit")
+    world:slash("limit off")
+    world:slash("debug")
+    equal(world:printed("0 of them outside this instance. Downranking limit: none."), 1, "debug without a limit")
+    equal(world:printed("Debug stopped"), 0, "no errors")
+end)
+
+test("the rank window greys out the ranks below the limit", function()
+    local world = strictWorld()
+    wrathRanks(world)
+    world:slash("limit 2")
+    world:slash("window")
+    clickSpell(world, "Wrath")
+    local window, rows = world.env.ForeverRankWindow, windowRows(world)
+    equal(rowText(rows[2]), "- Wrath | Best: Rank 4 (0.81 DPM)", "spell line")
+    equal(rowText(rows[3]), "Rank 1 | 10 | 16 | 1.60 | 10.7", "a rank below the limit keeps its numbers")
+    equal(rows[3].label.text, "|cff808080Rank 1|r", "the most efficient rank is below the limit")
+    equal(rows[5].label.text, "|cff808080Rank 3|r", "the last rank below the limit")
+    equal(rows[6].label.text, "|cff00ff00Rank 4|r", "the best rank within the limit")
+    equal(rows[7].label.text, "|cffffffffRank 5|r", "a rank within the limit")
+    equal(rows[8].label.text, "|cffffd100Rank 6|r", "the highest rank")
+    for column, text in ipairs({"10", "16", "1.60", "10.7"}) do
+        equal(rows[3].cells[column].text, "|cff808080" .. text .. "|r", "greyed column " .. column)
+    end
+    equal(rows[6].cells[3].text, "0.81", "numbers within the limit are not greyed")
+    near(rows[3].bar.width, 56, "bars still compare with the most efficient rank")
+    near(rows[6].bar.width, 56 * 0.81 / 1.6, "the best rank's bar")
+    near(rows[6].bar.color[2], 0.8, "the best rank's bar is green")
+    near(rows[3].bar.color[1], 0.5, "a greyed rank's bar is grey")
+    near(rows[3].bar.color[4], 0.35, "and faint")
+    near(rows[7].bar.color[3], 0.7, "other bars keep their color")
+    equal(window.limit.text, "Downranking limit: 2 ranks", "the window names the limit")
+    equal(window.footer.text, "Green: best per mana. Gold: highest rank. Grey: below your limit.", "legend")
+
+    world:slash("limit 1")
+    rows = windowRows(world)
+    equal(rows[8].label.text, "|cff00ff00Rank 6|r", "a highest rank that is the best is green")
+    equal(rows[6].label.text, "|cff808080Rank 4|r", "Rank 4 is below the limit now")
+    equal(window.limit.text, "Downranking limit: 1 rank", "one rank")
+
+    world:slash("limit off")
+    rows = windowRows(world)
+    equal(window.limit.text, "", "no limit, no note")
+    equal(rows[3].label.text, "|cff00ff00Rank 1|r", "Rank 1 is the best again")
+    equal(rows[3].cells[3].text, "1.60", "and no longer greyed")
+    equal(rows[4].label.text, "|cffffffffRank 2|r", "other ranks are white")
+    near(rows[4].bar.color[3], 0.7, "with their usual bar")
+    near(rows[8].bar.width, 56 * 0.74375 / 1.6, "bars as before")
+    equal(window.footer.text, "Green: best per mana. Gold: highest rank. Output includes estimated crits.", "legend without a limit")
+    -- A spell without ranks is never below a limit.
+    world:addSpell(9, "Gift", 1, "Heals the target for 90.", 30)
+    world.state.spells[9].rank = ""
+    world:learn(9)
+    world:slash("limit 2")
+    world:scan()
+    clickSpell(world, "Gift")
+    rows = windowRows(world)
+    equal(rowText(rows[2]), "- Gift | 3.00 HPM", "a spell without ranks")
+    equal(rows[3].label.text, "|cff00ff00(no rank)|r", "its single line is its best")
+    equal(rows[3].cells[3].text, "3.00", "and is not greyed")
+end)
+
+test("a limit set in combat reaches the badges after the fight", function()
+    local world = newWorld()
+    wrathRanks(world)
+    world.state.actions[1], world.state.actions[2] = 1, 4
+    local low, mid = world:button("ActionButton1", 1), world:button("ActionButton2", 2)
+    world:scan()
+    world.state.combat = true
+    world:slash("limit 2")
+    world:drainTimers()
+    equal(world.env.ForeverRankDB.downrankLimit, 2, "saved at once")
+    equal(world:printed("Downranking limit: 2 ranks."), 1, "confirmed at once")
+    equal(low.foreverRankBadge.text, "|cff00ff00R1|r", "badges are left alone in combat")
+    world.state.combat = false
+    world:event("PLAYER_REGEN_ENABLED")
+    world:drainTimers()
+    equal(mid.foreverRankBadge.text, "|cff00ff00R4|r", "the best rank within the limit after combat")
+    equal(low.foreverRankBadge.text, "|cffaaaaaaR1|r", "Rank 1 after combat")
+end)
+
+test("the limit also applies to measurements kept from outside an instance", function()
+    local world = newWorld()
+    wrathRanks(world)
+    world:scan()
+    world:slash("limit 2")
+    world:enterInstance()
+    equal((wrathLeaders(world)), "Rank 4", "inside")
+    local text = tooltipText(world:tooltip(6))
+    assert(text:find("Best Rank Within Limit:\n|cffffd100Rank 4|r (0.81 DPM)", 1, true), "tooltip inside: " .. text)
+    world:slash("limit off")
+    equal((wrathLeaders(world)), "Rank 1", "and without the limit")
 end)
 
 -- Other client languages ---------------------------------------------------------
